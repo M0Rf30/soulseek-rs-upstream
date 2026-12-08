@@ -12,12 +12,14 @@
 
 use super::{
     ActiveUpload, ClientContext, ClientEvent, Duration, Instant, Offer,
-    PeerRegistry, UploadJob,
+    PeerRegistry, UploadGroupState, UploadJob,
 };
 use crate::types::{UploadInfo, UploadStatus};
-use crate::upload_policy::QueueOrder;
+use crate::upload_policy::{QueueOrder, UploadGroup};
+use crate::utils::rate_limit::RateLimit;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// How many users' last turns round-robin ordering remembers.
 const MAX_TRACKED_TURNS: usize = 4096;
@@ -67,20 +69,53 @@ pub struct QueuedUpload {
     pub privileged: bool,
     /// Arrival order, so the tie-break among equals is first-come.
     pub seq: u64,
+    /// The group the policy put the upload in: it is served within that
+    /// group's slots and order.
+    pub group: Option<String>,
     /// Whether this wait has been recorded in the upload events yet. Each is
     /// recorded once: re-recording the whole queue on every pump is what made
     /// a long queue quadratic to maintain.
     pub recorded: bool,
 }
 
-/// How ties within a priority and privilege tier are broken.
+/// How ties within a priority and privilege tier are broken: first come,
+/// first served, or the user served least recently first, as the client or
+/// the upload's group has it.
 #[derive(Clone, Copy)]
-pub enum Turns<'a> {
-    /// First come, first served.
-    Fifo,
-    /// Whoever was served least recently, by the serving count each user was
-    /// last served at; a user never served goes first.
-    RoundRobin(&'a HashMap<String, u64>),
+pub struct Turns<'a> {
+    default: QueueOrder,
+    /// The serving count each user was last served at; a user never served
+    /// goes first.
+    served: &'a HashMap<String, u64>,
+    groups: &'a HashMap<String, UploadGroupState>,
+}
+
+#[cfg(test)]
+impl Turns<'static> {
+    /// First come, first served, with no groups.
+    fn fifo() -> Self {
+        use std::sync::LazyLock;
+        static SERVED: LazyLock<HashMap<String, u64>> =
+            LazyLock::new(HashMap::new);
+        static GROUPS: LazyLock<HashMap<String, UploadGroupState>> =
+            LazyLock::new(HashMap::new);
+        Self {
+            default: QueueOrder::Fifo,
+            served: &SERVED,
+            groups: &GROUPS,
+        }
+    }
+}
+
+impl Turns<'_> {
+    /// The order a job is ranked by: its group's, else the client's.
+    fn order_of(&self, job: &QueuedUpload) -> QueueOrder {
+        job.group
+            .as_ref()
+            .and_then(|group| self.groups.get(group))
+            .and_then(|group| group.order)
+            .unwrap_or(self.default)
+    }
 }
 
 /// What decides the order: the policy's priority, then donors, then the
@@ -89,10 +124,10 @@ fn rank(
     job: &QueuedUpload,
     turns: Turns<'_>,
 ) -> (std::cmp::Reverse<i32>, bool, u64, u64) {
-    let turn = match turns {
-        Turns::Fifo => 0,
-        Turns::RoundRobin(served) => {
-            served.get(&job.downloader).copied().unwrap_or(0)
+    let turn = match turns.order_of(job) {
+        QueueOrder::Fifo => 0,
+        QueueOrder::RoundRobin => {
+            turns.served.get(&job.downloader).copied().unwrap_or(0)
         }
     };
     (
@@ -111,15 +146,18 @@ pub fn serve_order(queue: &[QueuedUpload], turns: Turns<'_>) -> Vec<usize> {
     order
 }
 
-/// Which entry to serve next, or `None` when nobody is waiting.
+/// Which entry to serve next among those `eligible` admits, or `None` when
+/// nobody eligible is waiting.
 #[must_use]
 pub fn next_to_serve(
     queue: &[QueuedUpload],
     turns: Turns<'_>,
+    eligible: impl Fn(&QueuedUpload) -> bool,
 ) -> Option<usize> {
     queue
         .iter()
         .enumerate()
+        .filter(|(_, job)| eligible(job))
         .min_by_key(|(_, job)| rank(job, turns))
         .map(|(index, _)| index)
 }
@@ -162,6 +200,7 @@ impl ClientContext {
     /// repeat used to become a row of its own: a daemon left running for a few
     /// hours held several rows per file and offered the same transfer again
     /// and again. The first request keeps its place in line.
+    #[cfg(test)]
     pub fn enqueue_upload(
         &mut self,
         downloader: &str,
@@ -169,6 +208,21 @@ impl ClientContext {
         real_path: std::path::PathBuf,
         size: u64,
         priority: i32,
+    ) -> bool {
+        self.enqueue_upload_in_group(
+            downloader, filename, real_path, size, priority, None,
+        )
+    }
+
+    /// [`Self::enqueue_upload`] for an upload the policy put in `group`.
+    pub fn enqueue_upload_in_group(
+        &mut self,
+        downloader: &str,
+        filename: &str,
+        real_path: std::path::PathBuf,
+        size: u64,
+        priority: i32,
+        group: Option<String>,
     ) -> bool {
         if self.is_upload_pending(downloader, filename) {
             return false;
@@ -202,6 +256,7 @@ impl ClientContext {
             priority,
             privileged: self.privileged_users.contains(downloader),
             seq: self.upload_seq,
+            group,
             recorded: false,
         });
         true
@@ -233,13 +288,27 @@ impl ClientContext {
         mut next_token: impl FnMut() -> u32,
     ) -> (Option<PeerRegistry>, Vec<UploadOffer>) {
         let mut offers = Vec::new();
+        let mut in_group = self.uploads_in_groups();
         while self.has_free_upload_slot() {
-            let Some(index) = next_to_serve(&self.upload_queue, self.turns())
+            let groups = &self.upload_groups;
+            let Some(index) =
+                next_to_serve(&self.upload_queue, self.turns(), |job| {
+                    job.group.as_ref().is_none_or(|group| {
+                        let running = in_group.get(group).copied().unwrap_or(0);
+                        groups
+                            .get(group)
+                            .and_then(|state| state.slots)
+                            .is_none_or(|slots| running < slots)
+                    })
+                })
             else {
                 break;
             };
             let job = self.upload_queue.remove(index);
             self.note_served(&job.downloader);
+            if let Some(group) = &job.group {
+                *in_group.entry(group.clone()).or_default() += 1;
+            }
             let token = next_token();
             offers.push(UploadOffer {
                 requester_key: job.downloader.clone(),
@@ -256,6 +325,7 @@ impl ClientContext {
                     size: job.size,
                     deadline: Instant::now() + OFFER_TIMEOUT,
                     offer: Offer::Sent,
+                    group: job.group,
                 },
             );
         }
@@ -318,6 +388,57 @@ impl ClientContext {
                     matches!(upload.status, UploadStatus::InProgress)
                 })
                 .count()
+    }
+
+    /// How many uploads occupy a slot in each group: the offered and the
+    /// streaming, as for [`Self::uploads_in_flight`].
+    fn uploads_in_groups(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        if self.upload_groups.is_empty() {
+            return counts;
+        }
+        let offered =
+            self.uploads.values().filter_map(|job| job.group.as_ref());
+        let streaming = self
+            .active_uploads
+            .values()
+            .filter(|upload| matches!(upload.status, UploadStatus::InProgress))
+            .filter_map(|upload| upload.group.as_ref());
+        for group in offered.chain(streaming) {
+            *counts.entry(group.clone()).or_default() += 1;
+        }
+        counts
+    }
+
+    /// Define or change an upload group. The limiter of an existing group is
+    /// kept, so transfers already running pick the new speed up.
+    pub(super) fn set_upload_group(&mut self, name: &str, group: UploadGroup) {
+        let speed = if let Some(state) = self.upload_groups.get(name) {
+            state.speed.clone()
+        } else {
+            Arc::new(RateLimit::child_of(self.upload_speed.limiter()))
+        };
+        // The limiter reads zero as "no limit"; a cap of zero is a trickle.
+        speed.set(group.speed_limit.map_or(0, |limit| limit.max(1)));
+        self.upload_groups.insert(
+            name.to_string(),
+            UploadGroupState {
+                slots: group.slots,
+                order: group.order,
+                speed,
+            },
+        );
+    }
+
+    /// The limiter an upload in `group` draws from: the group's, which draws
+    /// from the client-wide one in turn, or the client-wide one alone.
+    pub(super) fn upload_limiter(&self, group: Option<&str>) -> Arc<RateLimit> {
+        group
+            .and_then(|name| self.upload_groups.get(name))
+            .map_or_else(
+                || self.upload_speed.limiter(),
+                |state| state.speed.clone(),
+            )
     }
 
     pub(super) fn has_free_upload_slot(&self) -> bool {
@@ -451,18 +572,16 @@ impl ClientContext {
 
     /// The tie-break the queue currently runs on.
     const fn turns(&self) -> Turns<'_> {
-        match self.queue_order {
-            QueueOrder::Fifo => Turns::Fifo,
-            QueueOrder::RoundRobin => Turns::RoundRobin(&self.last_served),
+        Turns {
+            default: self.queue_order,
+            served: &self.last_served,
+            groups: &self.upload_groups,
         }
     }
 
     /// `user` was just handed a slot: their next request goes behind
     /// everyone who has been waiting longer for theirs.
     fn note_served(&mut self, user: &str) {
-        if self.queue_order != QueueOrder::RoundRobin {
-            return;
-        }
         self.served_count += 1;
         self.last_served.insert(user.to_string(), self.served_count);
         // Users come and go; only recent turns decide anything.
@@ -653,20 +772,21 @@ mod tests {
             priority: 0,
             privileged,
             seq,
+            group: None,
             recorded: false,
         }
     }
 
     #[test]
     fn an_empty_queue_serves_nobody() {
-        assert_eq!(next_to_serve(&[], Turns::Fifo), None);
+        assert_eq!(next_to_serve(&[], Turns::fifo(), |_| true), None);
     }
 
     #[test]
     fn equals_are_served_in_the_order_they_asked() {
         let queue = [queued("amy", false, 1), queued("bob", false, 2)];
-        assert_eq!(next_to_serve(&queue, Turns::Fifo), Some(0));
-        assert_eq!(serve_order(&queue, Turns::Fifo), [0, 1]);
+        assert_eq!(next_to_serve(&queue, Turns::fifo(), |_| true), Some(0));
+        assert_eq!(serve_order(&queue, Turns::fifo()), [0, 1]);
     }
 
     #[test]
@@ -676,7 +796,7 @@ mod tests {
             queued("late_donor", true, 2),
         ];
         assert_eq!(
-            next_to_serve(&queue, Turns::Fifo),
+            next_to_serve(&queue, Turns::fifo(), |_| true),
             Some(1),
             "the donor jumps the plain user who was already waiting"
         );
@@ -689,7 +809,7 @@ mod tests {
             queued("plain", false, 2),
             queued("donor_early", true, 5),
         ];
-        let order: Vec<&str> = serve_order(&queue, Turns::Fifo)
+        let order: Vec<&str> = serve_order(&queue, Turns::fifo())
             .into_iter()
             .map(|i| queue[i].downloader.as_str())
             .collect();
@@ -700,11 +820,11 @@ mod tests {
     fn the_reported_place_counts_from_one() {
         let queue = [queued("amy", false, 1), queued("bob", false, 2)];
         assert_eq!(
-            place_in_queue(&queue, Turns::Fifo, "amy", "@@share\\amy.mp3"),
+            place_in_queue(&queue, Turns::fifo(), "amy", "@@share\\amy.mp3"),
             Some(1)
         );
         assert_eq!(
-            place_in_queue(&queue, Turns::Fifo, "bob", "@@share\\bob.mp3"),
+            place_in_queue(&queue, Turns::fifo(), "bob", "@@share\\bob.mp3"),
             Some(2)
         );
     }
@@ -713,12 +833,22 @@ mod tests {
     fn the_reported_place_reflects_being_overtaken() {
         let mut queue = vec![queued("plain", false, 1)];
         assert_eq!(
-            place_in_queue(&queue, Turns::Fifo, "plain", "@@share\\plain.mp3"),
+            place_in_queue(
+                &queue,
+                Turns::fifo(),
+                "plain",
+                "@@share\\plain.mp3"
+            ),
             Some(1)
         );
         queue.push(queued("donor", true, 2));
         assert_eq!(
-            place_in_queue(&queue, Turns::Fifo, "plain", "@@share\\plain.mp3"),
+            place_in_queue(
+                &queue,
+                Turns::fifo(),
+                "plain",
+                "@@share\\plain.mp3"
+            ),
             Some(2),
             "a peer that got overtaken must be told so, not left on 1"
         );
@@ -728,11 +858,11 @@ mod tests {
     fn a_file_nobody_queued_has_no_place() {
         let queue = [queued("amy", false, 1)];
         assert_eq!(
-            place_in_queue(&queue, Turns::Fifo, "amy", "@@share\\other.mp3"),
+            place_in_queue(&queue, Turns::fifo(), "amy", "@@share\\other.mp3"),
             None
         );
         assert_eq!(
-            place_in_queue(&queue, Turns::Fifo, "zoe", "@@share\\amy.mp3"),
+            place_in_queue(&queue, Turns::fifo(), "zoe", "@@share\\amy.mp3"),
             None
         );
     }
@@ -751,6 +881,7 @@ mod context_tests {
     use super::{ACCEPTED_TIMEOUT, FINISHED_UPLOADS_KEPT, OFFER_TIMEOUT};
     use crate::client::{ActiveUpload, ClientContext, DEFAULT_UPLOAD_SLOTS};
     use crate::types::UploadStatus;
+    use crate::upload_policy::{QueueOrder, UploadGroup};
     use std::path::PathBuf;
 
     /// A context with `slots` upload slots and a token counter that hands out
@@ -794,7 +925,19 @@ mod context_tests {
             )),
             status,
             started: std::time::Instant::now(),
+            group: None,
         }
+    }
+
+    fn ask_in(ctx: &mut ClientContext, user: &str, file: &str, group: &str) {
+        ctx.enqueue_upload_in_group(
+            user,
+            file,
+            PathBuf::from("/tmp/x"),
+            4096,
+            0,
+            Some(group.to_string()),
+        );
     }
 
     /// Move the offer under `token` on to streaming, as `spawn_serve` does.
@@ -1075,6 +1218,75 @@ mod context_tests {
             ctx.take_upload_events().is_empty(),
             "an unchanged queue has nothing new to say"
         );
+    }
+
+    #[test]
+    fn a_group_with_one_slot_leaves_free_slots_to_the_others() {
+        let (mut ctx, mut token) = context(3);
+        ctx.set_upload_group(
+            "slow",
+            UploadGroup {
+                slots: Some(1),
+                ..UploadGroup::default()
+            },
+        );
+        ask_in(&mut ctx, "a", "f.mp3", "slow");
+        ask_in(&mut ctx, "b", "f.mp3", "slow");
+        ask(&mut ctx, "c", "f.mp3");
+
+        assert_eq!(
+            offered(&mut ctx, &mut token),
+            ["a", "c"],
+            "b waits for the group's slot though a global one is free"
+        );
+        assert_eq!(ctx.place_in_queue("b", "f.mp3"), Some(1));
+    }
+
+    #[test]
+    fn a_group_slot_is_freed_when_its_upload_ends() {
+        let (mut ctx, mut token) = context(3);
+        ctx.set_upload_group(
+            "slow",
+            UploadGroup {
+                slots: Some(1),
+                ..UploadGroup::default()
+            },
+        );
+        ask_in(&mut ctx, "a", "f.mp3", "slow");
+        ask_in(&mut ctx, "b", "f.mp3", "slow");
+        assert_eq!(offered(&mut ctx, &mut token), ["a"]);
+
+        start_streaming(&mut ctx, 1);
+        ctx.active_uploads.get_mut(&1).unwrap().group = Some("slow".into());
+        assert!(offered(&mut ctx, &mut token).is_empty());
+        ctx.active_uploads.get_mut(&1).unwrap().status =
+            UploadStatus::Completed;
+        assert_eq!(offered(&mut ctx, &mut token), ["b"]);
+    }
+
+    #[test]
+    fn a_group_orders_its_own_uploads_round_robin_inside_a_fifo_queue() {
+        let (mut ctx, mut token) = context(1);
+        ctx.set_upload_group(
+            "fair",
+            UploadGroup {
+                order: Some(QueueOrder::RoundRobin),
+                ..UploadGroup::default()
+            },
+        );
+        ask(&mut ctx, "blocker", "f.mp3");
+        offered(&mut ctx, &mut token);
+        ask_in(&mut ctx, "greedy", "1.mp3", "fair");
+        ask_in(&mut ctx, "greedy", "2.mp3", "fair");
+        ask_in(&mut ctx, "meek", "1.mp3", "fair");
+        ctx.last_served.insert("greedy".into(), 50);
+
+        let order: Vec<String> = ctx
+            .queued_uploads()
+            .into_iter()
+            .map(|upload| upload.username)
+            .collect();
+        assert_eq!(order, ["meek", "greedy", "greedy"]);
     }
 
     #[test]

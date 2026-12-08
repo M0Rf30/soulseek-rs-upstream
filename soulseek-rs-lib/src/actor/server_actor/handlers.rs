@@ -569,6 +569,11 @@ impl ServerActor {
         token: u32,
         query: String,
     ) {
+        // Answering is slower than asking: past the cap, a search is not
+        // worth the wait it would add for the ones behind it.
+        if !self.search_backlog.try_enter() {
+            return;
+        }
         if let Err(e) =
             self.client_channel.send(ClientOperation::IncomingSearch {
                 from_parent: false,
@@ -577,6 +582,7 @@ impl ServerActor {
                 query,
             })
         {
+            self.search_backlog.leave();
             error!("[server] forward IncomingSearch: {}", e);
         }
     }

@@ -119,6 +119,7 @@ impl Client {
         server_actor.set_session_watch(self.session.clone());
         server_actor.set_cancel(self.cancel.clone());
         server_actor.set_login_password(self.password.clone());
+        server_actor.set_search_backlog(ctx.search_backlog.clone());
 
         self.server_handle = Some(ctx.actor_system.spawn_with_handle(
             server_actor,

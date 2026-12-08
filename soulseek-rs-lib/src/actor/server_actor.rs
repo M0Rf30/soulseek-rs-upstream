@@ -50,6 +50,7 @@ use crate::types::{
     ClientVersion, Recommendation, RoomEvent, RoomInfo, RoomUserStats,
     SessionLoss, SessionWatch, SimilarUser, UserInterests,
 };
+use crate::utils::backlog::Backlog;
 use crate::utils::lock::{MutexExt, RwLockExt};
 
 use std::io::{self, Write};
@@ -315,6 +316,8 @@ pub struct ServerActor {
     session: SessionWatch,
     cancel: CancelHandle,
     login_password: Arc<Mutex<LoginPassword>>,
+    /// Counts the searches sent to the client and not yet taken up.
+    search_backlog: Arc<Backlog>,
 }
 
 /// The messages a client sends right after a successful login: its shared-file
@@ -371,6 +374,7 @@ impl ServerActor {
             session: SessionWatch::default(),
             cancel: CancelHandle::new(),
             login_password: Arc::default(),
+            search_backlog: Arc::default(),
         }
     }
 
@@ -382,6 +386,12 @@ impl ServerActor {
     /// Share the password the client logs in with. A change is written here
     /// in the order the server's messages arrive, so a session loss that
     /// follows the confirmation always finds the new password.
+    /// Share the count of searches waiting for the client with the client, so
+    /// it can cap them.
+    pub(crate) fn set_search_backlog(&mut self, backlog: Arc<Backlog>) {
+        self.search_backlog = backlog;
+    }
+
     pub fn set_login_password(&mut self, password: Arc<Mutex<LoginPassword>>) {
         self.login_password = password;
     }

@@ -15,9 +15,35 @@ impl Client {
             .unwrap_or_default()
     }
 
+    /// Cap the total speed of all downloads, in bytes per second; zero
+    /// removes the cap. Takes effect at once, on transfers already running.
+    ///
+    /// This is the primary limit; see [`Client::set_alt_download_speed_limit`]
+    /// and [`Client::use_alt_download_speed_limit`] for the one to switch to.
     pub fn set_download_speed_limit(&self, bytes_per_second: u64) {
-        if let Ok(ctx) = self.context.read_safe() {
-            ctx.download_speed_limit.set(bytes_per_second);
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.download_speed.set_primary(
+                (bytes_per_second > 0).then_some(bytes_per_second),
+            );
+        }
+    }
+
+    /// Set the alternative download limit, in bytes per second (zero is
+    /// unlimited). It applies only while selected with
+    /// [`Client::use_alt_download_speed_limit`].
+    pub fn set_alt_download_speed_limit(&self, bytes_per_second: u64) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.download_speed.set_alternative(
+                (bytes_per_second > 0).then_some(bytes_per_second),
+            );
+        }
+    }
+
+    /// Switch between the primary (`false`) and alternative (`true`)
+    /// download limits, at runtime.
+    pub fn use_alt_download_speed_limit(&self, alternative: bool) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.download_speed.use_alternative(alternative);
         }
     }
 

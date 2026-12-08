@@ -32,8 +32,14 @@ impl UploadPolicy for Scripted {
         ));
         match user {
             "banned" => UploadDecision::Refuse(RefuseReason::Banned),
-            "vip" => UploadDecision::Accept { priority: 5 },
-            _ => UploadDecision::Accept { priority: 0 },
+            "vip" => UploadDecision::Accept {
+                priority: 5,
+                group: None,
+            },
+            _ => UploadDecision::Accept {
+                priority: 0,
+                group: None,
+            },
         }
     }
 }

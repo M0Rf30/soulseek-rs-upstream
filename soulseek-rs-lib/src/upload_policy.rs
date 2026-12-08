@@ -44,7 +44,16 @@ pub enum UploadDecision {
     /// Queue it. Higher `priority` is served first; the privileged-user
     /// order and then arrival order break ties. Plain requests have
     /// priority 0.
-    Accept { priority: i32 },
+    ///
+    /// `group` names a group set with
+    /// [`Client::set_upload_group`](crate::Client::set_upload_group): the
+    /// upload then also falls under that group's slots, speed limit and
+    /// queue order. `None`, or a name no group was set for, leaves it under
+    /// the client-wide ones only.
+    Accept {
+        priority: i32,
+        group: Option<String>,
+    },
     /// Turn it down, telling the peer why.
     Refuse(RefuseReason),
 }
@@ -76,6 +85,21 @@ pub enum QueueOrder {
     /// The user served least recently goes first, so one peer asking for a
     /// hundred files cannot hold everyone else behind them.
     RoundRobin,
+}
+
+/// Slots, speed and queue order of a group of uploads.
+///
+/// See [`UploadDecision::Accept`]. A field left `None` keeps the client-wide
+/// setting; the group's uploads also count against the client-wide slots and
+/// speed limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadGroup {
+    /// Uploads to the group running at once.
+    pub slots: Option<usize>,
+    /// Bytes per second for all the group's uploads together.
+    pub speed_limit: Option<u64>,
+    /// How the group's waiting uploads are ordered among equals.
+    pub order: Option<QueueOrder>,
 }
 
 #[cfg(test)]

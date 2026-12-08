@@ -118,6 +118,10 @@ pub struct SearchLimits {
     /// `None` answers every one (a parent's still fall under the
     /// distributed network's own budget).
     pub incoming_per_second: Option<u32>,
+    /// Searches from the network that may wait for us to get to them; one
+    /// that arrives while this many wait is dropped unanswered (slskd's
+    /// `circuit_breaker`). `None` lets them queue without limit.
+    pub incoming_backlog: Option<usize>,
 }
 
 impl Default for SearchLimits {
@@ -127,6 +131,7 @@ impl Default for SearchLimits {
             max_files: MAX_SEARCH_FILES,
             reply_files: MAX_SEARCH_REPLY_FILES,
             incoming_per_second: None,
+            incoming_backlog: None,
         }
     }
 }

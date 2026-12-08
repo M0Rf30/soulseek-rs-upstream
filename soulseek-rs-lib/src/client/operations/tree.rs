@@ -34,13 +34,18 @@ impl Client {
                     let before = ctx.children.len();
                     ctx.children.broadcast_search(&username, token, &query);
                     let dropped = ctx.children.len() != before;
-                    if let Some(ops) = &ctx.operations {
-                        let _ = ops.send(ClientOperation::IncomingSearch {
-                            username,
-                            token,
-                            query,
-                            from_parent: true,
-                        });
+                    if let Some(ops) = &ctx.operations
+                        && ctx.search_backlog.try_enter()
+                        && ops
+                            .send(ClientOperation::IncomingSearch {
+                                username,
+                                token,
+                                query,
+                                from_parent: true,
+                            })
+                            .is_err()
+                    {
+                        ctx.search_backlog.leave();
                     }
                     drop(ctx);
                     // A child the relay dropped frees a slot the server

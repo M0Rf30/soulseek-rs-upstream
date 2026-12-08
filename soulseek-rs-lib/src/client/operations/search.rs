@@ -25,6 +25,11 @@ impl Client {
         else {
             return;
         };
+        // It is being taken up, so it no longer waits.
+        match client_context.read_safe() {
+            Ok(ctx) => ctx.search_backlog.leave(),
+            Err(_) => return,
+        }
         {
             // Every search we receive comes from the tree: from
             // our parent, or from the server acting as one. That

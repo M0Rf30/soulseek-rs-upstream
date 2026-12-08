@@ -9,6 +9,9 @@ const TICKS_PER_SECOND: u64 = 1000 / TICK.as_millis() as u64;
 pub struct RateLimit {
     bytes_per_second: AtomicU64,
     bucket: Mutex<Bucket>,
+    /// A limit this one sits under: what passes here also draws from it, so
+    /// a group's cap and the total cap both hold.
+    parent: Option<Arc<Self>>,
 }
 
 #[derive(Default)]
@@ -18,12 +21,31 @@ struct Bucket {
 }
 
 impl RateLimit {
+    /// A limiter, unlimited until [`RateLimit::set`], whose traffic also
+    /// counts against `parent`.
+    pub fn child_of(parent: Arc<Self>) -> Self {
+        Self {
+            parent: Some(parent),
+            ..Self::default()
+        }
+    }
+
     pub fn set(&self, bytes_per_second: u64) {
         self.bytes_per_second
             .store(bytes_per_second, Ordering::Relaxed);
     }
 
     pub fn take(&self, want: usize) -> usize {
+        let granted = self.take_own(want);
+        let Some(parent) = &self.parent else {
+            return granted;
+        };
+        let passed = parent.take(granted);
+        self.give_back_own(granted - passed);
+        passed
+    }
+
+    fn take_own(&self, want: usize) -> usize {
         loop {
             let rate = self.bytes_per_second.load(Ordering::Relaxed);
             if rate == 0 {
@@ -48,6 +70,13 @@ impl RateLimit {
     }
 
     pub fn give_back(&self, unused: usize) {
+        self.give_back_own(unused);
+        if let Some(parent) = &self.parent {
+            parent.give_back(unused);
+        }
+    }
+
+    fn give_back_own(&self, unused: usize) {
         if unused == 0 || self.bytes_per_second.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -58,20 +87,21 @@ impl RateLimit {
     }
 }
 
-/// The cap on what uploads send, with a second figure to swap in at will.
+/// The cap on what uploads (or downloads) move, with a second figure to swap
+/// in at will.
 ///
-/// One limiter serves every upload at once, so the cap is on the total. The
+/// One limiter serves every transfer at once, so the cap is on the total. The
 /// primary and alternative limits are the two settings a "turtle mode"
 /// switches between; `None` means unlimited.
 #[derive(Default)]
-pub struct UploadSpeed {
+pub struct SpeedLimit {
     limiter: Arc<RateLimit>,
     primary: Option<u64>,
     alternative: Option<u64>,
     use_alternative: bool,
 }
 
-impl UploadSpeed {
+impl SpeedLimit {
     /// The limiter the running uploads draw from.
     pub fn limiter(&self) -> Arc<RateLimit> {
         self.limiter.clone()
@@ -161,8 +191,36 @@ mod tests {
     }
 
     #[test]
+    fn a_child_is_held_to_its_own_cap_and_to_its_parents() {
+        let parent = Arc::new(RateLimit::default());
+        let child = RateLimit::child_of(parent.clone());
+        child.set(20_000);
+        // Only the child's cap: unlimited parent.
+        let started = Instant::now();
+        let mut taken = 0;
+        while taken < 6_000 {
+            taken += child.take(4096);
+        }
+        assert!(started.elapsed() >= 2 * TICK);
+
+        // The parent's cap is tighter than the child's.
+        child.set(1_000_000);
+        parent.set(20_000);
+        let started = Instant::now();
+        let mut taken = 0;
+        while taken < 6_000 {
+            taken += child.take(4096);
+        }
+        assert!(
+            started.elapsed() >= 2 * TICK,
+            "the parent's 20 kB/s must bind the child: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn the_active_upload_limit_is_the_one_selected() {
-        let mut speed = UploadSpeed::default();
+        let mut speed = SpeedLimit::default();
         assert_eq!(speed.active(), None);
         speed.set_primary(Some(1_000));
         speed.set_alternative(Some(50));
@@ -177,7 +235,7 @@ mod tests {
 
     #[test]
     fn switching_limits_changes_the_pace_of_the_shared_limiter() {
-        let mut speed = UploadSpeed::default();
+        let mut speed = SpeedLimit::default();
         let limiter = speed.limiter();
         speed.set_primary(Some(20_000));
         let started = Instant::now();

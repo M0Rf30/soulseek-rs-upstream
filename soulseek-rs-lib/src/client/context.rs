@@ -6,7 +6,7 @@
 
 use crate::types::SearchLimits;
 use crate::upload_policy::QueueOrder;
-use crate::utils::rate_limit::UploadSpeed;
+use crate::utils::rate_limit::SpeedLimit;
 
 use super::{
     ActorSystem, Arc, AtomicBool, AtomicUsize, BROKER_CONNECT_TIMEOUT,
@@ -34,6 +34,13 @@ impl ClientContext {
         }
         self.incoming_searches.1 += 1;
         self.incoming_searches.1 <= limit
+    }
+
+    /// Replace the search limits, the backlog cap included.
+    pub(crate) fn set_search_limits(&mut self, limits: SearchLimits) {
+        self.search_backlog
+            .set_max(limits.incoming_backlog.unwrap_or(usize::MAX));
+        self.search_limits = limits;
     }
 
     /// A context for the client that logs in as `username`.
@@ -66,16 +73,18 @@ impl ClientContext {
             pending_connect_tokens: HashMap::new(),
             poll_lookups: HashSet::new(),
             max_peers: Arc::new(AtomicUsize::new(DEFAULT_MAX_PEERS)),
-            download_speed_limit: Arc::default(),
-            upload_speed: UploadSpeed::default(),
+            download_speed: SpeedLimit::default(),
+            upload_speed: SpeedLimit::default(),
             upload_policy: None,
             queue_order: QueueOrder::default(),
+            upload_groups: HashMap::new(),
             last_served: HashMap::new(),
             served_count: 0,
             shares: Arc::new(Shares::empty()),
             profile: OwnProfile::default(),
             search_limits: SearchLimits::default(),
             incoming_searches: (Instant::now(), 0),
+            search_backlog: Arc::default(),
             shared_directories: Vec::new(),
             peer_addresses: HashMap::new(),
             pending_peer_messages: HashMap::new(),

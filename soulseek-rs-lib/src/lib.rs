@@ -55,5 +55,5 @@ pub use types::{
     UserStats, UserStatus,
 };
 pub use upload_policy::{
-    QueueOrder, RefuseReason, UploadDecision, UploadPolicy,
+    QueueOrder, RefuseReason, UploadDecision, UploadGroup, UploadPolicy,
 };

@@ -537,8 +537,8 @@ impl DownloadPeer {
         let speed_limit = client_context
             .read()
             .map_err(|_| DownloadError::LockPoisoned)?
-            .download_speed_limit
-            .clone();
+            .download_speed
+            .limiter();
         let mut last_data = Instant::now();
 
         loop {

@@ -2182,7 +2182,10 @@ impl UploadPolicy for RefusesByName {
             "other.bin" => UploadDecision::Refuse(RefuseReason::Other(
                 "come back later".into(),
             )),
-            _ => UploadDecision::Accept { priority: 0 },
+            _ => UploadDecision::Accept {
+                priority: 0,
+                group: None,
+            },
         }
     }
 }

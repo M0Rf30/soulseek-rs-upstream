@@ -203,24 +203,28 @@ impl Client {
                     (Some((_, size)), Some(policy)) => {
                         policy.decide(&requester_key, ip, &filename, *size)
                     }
-                    (Some(_), None) => UploadDecision::Accept { priority: 0 },
+                    (Some(_), None) => UploadDecision::Accept {
+                        priority: 0,
+                        group: None,
+                    },
                 };
                 let refusal = match (decision, file) {
                     (UploadDecision::Refuse(reason), _) => {
                         Some(reason.text().to_string())
                     }
                     (
-                        UploadDecision::Accept { priority },
+                        UploadDecision::Accept { priority, group },
                         Some((path, size)),
                     ) => {
                         match client_context.write_safe() {
                             Ok(mut ctx) => {
-                                ctx.enqueue_upload(
+                                ctx.enqueue_upload_in_group(
                                     &requester_key,
                                     &filename,
                                     path,
                                     size,
                                     priority,
+                                    group,
                                 );
                             }
                             Err(e) => {

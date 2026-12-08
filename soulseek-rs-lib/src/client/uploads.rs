@@ -8,7 +8,7 @@ use crate::actor::peer_registry::PeerRegistry;
 use crate::message::server::MessageFactory;
 use crate::peer::{ConnectionType, upload_peer};
 use crate::types::UploadStatus;
-use crate::upload_policy::{QueueOrder, UploadPolicy};
+use crate::upload_policy::{QueueOrder, UploadGroup, UploadPolicy};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -120,6 +120,27 @@ impl Client {
             .write_safe()
             .map(|mut ctx| ctx.take_upload_events())
             .unwrap_or_default()
+    }
+
+    /// Define the group the upload policy can put uploads in by name (see
+    /// [`UploadDecision::Accept`](crate::UploadDecision::Accept)): its own
+    /// slots, speed limit and queue order, on top of the client-wide ones.
+    /// Setting a name again replaces the group at once, for uploads already
+    /// waiting or running too.
+    pub fn set_upload_group(&self, name: &str, group: UploadGroup) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.set_upload_group(name, group);
+        }
+        // More room in a group may let waiting uploads start.
+        Self::pump_upload_queue(&self.context);
+    }
+
+    /// Forget a group: its uploads fall back under the client-wide limits.
+    pub fn remove_upload_group(&self, name: &str) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.upload_groups.remove(name);
+        }
+        Self::pump_upload_queue(&self.context);
     }
 
     /// How many uploads run at once. Lowering it does not interrupt transfers
@@ -309,9 +330,10 @@ impl Client {
                 cancel: cancel.clone(),
                 status: UploadStatus::InProgress,
                 started: std::time::Instant::now(),
+                group: job.group.clone(),
             },
         );
-        let limit = ctx.upload_speed.limiter();
+        let limit = ctx.upload_limiter(job.group.as_deref());
         drop(ctx);
         let own = own_username.to_string();
         let real_path = job.real_path;
@@ -417,7 +439,9 @@ impl Client {
         }
         let Some((bytes_sent, cancel, limit)) =
             client_context.write_safe().ok().and_then(|mut ctx| {
-                let limit = ctx.upload_speed.limiter();
+                let group =
+                    ctx.active_uploads.get(&upload.token)?.group.clone();
+                let limit = ctx.upload_limiter(group.as_deref());
                 let active = ctx.active_uploads.get_mut(&upload.token)?;
                 active.started = std::time::Instant::now();
                 Some((active.bytes_sent.clone(), active.cancel.clone(), limit))

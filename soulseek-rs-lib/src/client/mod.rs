@@ -10,8 +10,9 @@ use crate::types::{
     UserStats, UserStatus,
 };
 use crate::upload_policy::{QueueOrder, UploadPolicy};
+use crate::utils::backlog::Backlog;
 use crate::utils::logger;
-use crate::utils::rate_limit::{RateLimit, UploadSpeed};
+use crate::utils::rate_limit::{RateLimit, SpeedLimit};
 use crate::{
     Transfer,
     actor::{ActorSystem, peer_registry::PeerRegistry},
@@ -143,6 +144,16 @@ struct UploadJob {
     /// When this job gives its slot back if it has not begun streaming.
     deadline: Instant,
     offer: Offer,
+    /// The group the policy put the upload in, if any.
+    group: Option<String>,
+}
+
+/// A group of uploads as the context keeps it: its settings and the limiter
+/// its uploads draw from, which in turn draws from the client-wide one.
+pub(crate) struct UploadGroupState {
+    pub(crate) slots: Option<usize>,
+    pub(crate) order: Option<QueueOrder>,
+    pub(crate) speed: Arc<RateLimit>,
 }
 
 /// How far the offer of an [`UploadJob`] has got.
@@ -184,6 +195,8 @@ struct ActiveUpload {
     status: crate::types::UploadStatus,
     /// When streaming began, so a snapshot can report a transfer rate.
     started: Instant,
+    /// The group the policy put the upload in, if any.
+    group: Option<String>,
 }
 
 impl ActiveUpload {
@@ -608,14 +621,19 @@ pub struct ClientContext {
     /// leaves those downloads queued: the next poll looks it up again.
     poll_lookups: HashSet<String>,
     max_peers: Arc<AtomicUsize>,
-    pub(crate) download_speed_limit: Arc<RateLimit>,
+    /// The cap on what all downloads together receive; see
+    /// [`Client::set_download_speed_limit`].
+    pub(crate) download_speed: SpeedLimit,
     /// The cap on what all uploads together send; see
     /// [`Client::set_upload_speed_limit`].
-    pub(crate) upload_speed: UploadSpeed,
+    pub(crate) upload_speed: SpeedLimit,
     /// The application's say over upload requests; see
     /// [`Client::set_upload_policy`].
     pub(crate) upload_policy: Option<Arc<dyn UploadPolicy>>,
     pub(crate) queue_order: QueueOrder,
+    /// Slots, speed and order of the upload groups the policy names; see
+    /// [`Client::set_upload_group`].
+    pub(crate) upload_groups: HashMap<String, UploadGroupState>,
     /// Serving count at which each user was last handed a slot, for
     /// round-robin ordering.
     last_served: HashMap<String, u64>,
@@ -628,6 +646,9 @@ pub struct ClientContext {
     pub search_limits: SearchLimits,
     /// Searches answered in the current second of the incoming throttle.
     incoming_searches: (Instant, u32),
+    /// Searches from the network waiting for the operations thread; capped by
+    /// [`SearchLimits::incoming_backlog`].
+    pub(crate) search_backlog: Arc<Backlog>,
     /// The directories the current share index was built from.
     pub shared_directories: Vec<String>,
     /// Peer listen addresses learned from GetPeerAddress responses.
@@ -840,7 +861,7 @@ impl Client {
         let mut context = ClientContext::for_user(&settings.username);
         context.children = children::Children::new(settings.accept_children);
         context.profile = settings.own_profile;
-        context.search_limits = settings.search_limits;
+        context.set_search_limits(settings.search_limits);
         let session = SessionWatch::with_events(context.events.clone());
         Self {
             enable_listen: settings.enable_listen,
@@ -1054,7 +1075,7 @@ impl Client {
     /// incoming searches that arrive from now on.
     pub fn set_search_limits(&self, limits: SearchLimits) {
         if let Ok(mut ctx) = self.context.write_safe() {
-            ctx.search_limits = limits;
+            ctx.set_search_limits(limits);
         }
     }
 
