@@ -4,6 +4,7 @@
 //! `client`, so these methods keep reaching its private fields without any
 //! of them having to be widened for the move.
 
+use crate::types::SearchLimits;
 use crate::upload_policy::QueueOrder;
 use crate::utils::rate_limit::UploadSpeed;
 
@@ -20,6 +21,21 @@ use super::{
 };
 
 impl ClientContext {
+    /// Whether to answer one more search from the network now, under
+    /// [`SearchLimits::incoming_per_second`].
+    pub(crate) fn admit_incoming_search(&mut self, now: Instant) -> bool {
+        let Some(limit) = self.search_limits.incoming_per_second else {
+            return true;
+        };
+        if now.saturating_duration_since(self.incoming_searches.0)
+            >= std::time::Duration::from_secs(1)
+        {
+            self.incoming_searches = (now, 0);
+        }
+        self.incoming_searches.1 += 1;
+        self.incoming_searches.1 <= limit
+    }
+
     /// A context for the client that logs in as `username`.
     #[must_use]
     pub fn for_user(username: &str) -> Self {
@@ -58,6 +74,8 @@ impl ClientContext {
             served_count: 0,
             shares: Arc::new(Shares::empty()),
             profile: OwnProfile::default(),
+            search_limits: SearchLimits::default(),
+            incoming_searches: (Instant::now(), 0),
             shared_directories: Vec::new(),
             peer_addresses: HashMap::new(),
             pending_peer_messages: HashMap::new(),

@@ -44,8 +44,9 @@ impl Client {
                     // Answering costs a scan of everything we
                     // share, so the budget applies to searches
                     // from the tree. The server's own are few.
-                    let answer =
-                        !from_parent || ctx.leaf.admit_search(Instant::now());
+                    let now = Instant::now();
+                    let answer = (!from_parent || ctx.leaf.admit_search(now))
+                        && ctx.admit_incoming_search(now);
                     // A child whose socket has gone is dropped by
                     // that write, which frees a slot the server
                     // should hear about.
@@ -67,6 +68,7 @@ impl Client {
             let response = match client_context.read_safe() {
                 Ok(ctx) => build_search_response(
                     &*ctx.shares,
+                    ctx.search_limits.reply_files,
                     &username,
                     &own_username,
                     token,

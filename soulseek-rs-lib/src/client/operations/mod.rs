@@ -99,14 +99,18 @@ impl Client {
 
                         // Find the search with matching token
                         let ClientContext {
-                            searches, events, ..
+                            searches,
+                            events,
+                            search_limits,
+                            ..
                         } = &mut *context;
                         for (query, search) in searches.iter_mut() {
                             if search.token == result_token {
                                 let copy = events
                                     .is_listening()
                                     .then(|| search_result.clone());
-                                if search.accept(search_result)
+                                if search
+                                    .accept_within(search_result, search_limits)
                                     && let Some(result) = copy
                                 {
                                     events.emit(|| {

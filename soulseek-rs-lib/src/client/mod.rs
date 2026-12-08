@@ -5,8 +5,9 @@ use crate::actor::server_actor::{
 use crate::download_store::DownloadStore;
 use crate::types::{
     ClientVersion, DownloadMetadata, DownloadStatus, Recommendation, RoomEvent,
-    RoomInfo, RoomTicker, RoomUserStats, SessionLoss, SessionWatch,
-    SimilarUser, UserInfo, UserInterests, UserPresence, UserStats, UserStatus,
+    RoomInfo, RoomTicker, RoomUserStats, SearchLimits, SessionLoss,
+    SessionWatch, SimilarUser, UserInfo, UserInterests, UserPresence,
+    UserStats, UserStatus,
 };
 use crate::upload_policy::{QueueOrder, UploadPolicy};
 use crate::utils::logger;
@@ -236,6 +237,7 @@ fn upload_speed(
 #[allow(clippy::too_many_arguments)]
 fn build_search_response(
     shares: &dyn ShareIndex,
+    reply_files: usize,
     user: &str,
     own_username: &str,
     token: u32,
@@ -245,8 +247,7 @@ fn build_search_response(
     queue_length: u32,
     excluded_phrases: &[String],
 ) -> Option<crate::message::Message> {
-    let matches =
-        shares.search(query, user, crate::types::MAX_SEARCH_REPLY_FILES);
+    let matches = shares.search(query, user, reply_files);
     // A file whose path carries a phrase the server excludes (code 160) is
     // left out of the reply, the way Nicotine+ does it: the exclusion is the
     // server policing what travels the search network, and answering with one
@@ -322,6 +323,8 @@ pub struct ClientSettings {
     /// clients built on this library should reserve their own block of
     /// minor versions (see [`ClientVersion`]).
     pub version: ClientVersion,
+    /// What a search keeps, carries and is answered at.
+    pub search_limits: SearchLimits,
     /// The profile peers see when they ask about us.
     pub own_profile: OwnProfile,
 }
@@ -353,6 +356,7 @@ impl Default for ClientSettings {
             shared_directories: Vec::new(),
             accept_children: false,
             version: ClientVersion::default(),
+            search_limits: SearchLimits::default(),
             own_profile: OwnProfile::default(),
         }
     }
@@ -620,6 +624,10 @@ pub struct ClientContext {
     pub shares: Arc<dyn ShareIndex>,
     /// What we answer a peer's request for our profile with.
     pub profile: OwnProfile,
+    /// What a search keeps, carries and is answered at.
+    pub search_limits: SearchLimits,
+    /// Searches answered in the current second of the incoming throttle.
+    incoming_searches: (Instant, u32),
     /// The directories the current share index was built from.
     pub shared_directories: Vec<String>,
     /// Peer listen addresses learned from GetPeerAddress responses.
@@ -832,6 +840,7 @@ impl Client {
         let mut context = ClientContext::for_user(&settings.username);
         context.children = children::Children::new(settings.accept_children);
         context.profile = settings.own_profile;
+        context.search_limits = settings.search_limits;
         let session = SessionWatch::with_events(context.events.clone());
         Self {
             enable_listen: settings.enable_listen,
@@ -1039,6 +1048,23 @@ impl Client {
         if let Ok(mut ctx) = self.context.write_safe() {
             ctx.profile = profile;
         }
+    }
+
+    /// Change the search limits; they apply to the responses and the
+    /// incoming searches that arrive from now on.
+    pub fn set_search_limits(&self, limits: SearchLimits) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.search_limits = limits;
+        }
+    }
+
+    /// The search limits now in force.
+    #[must_use]
+    pub fn search_limits(&self) -> SearchLimits {
+        self.context
+            .read_safe()
+            .map(|ctx| ctx.search_limits)
+            .unwrap_or_default()
     }
 
     /// The profile peers currently see.

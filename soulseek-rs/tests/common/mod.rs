@@ -147,6 +147,7 @@ pub fn login(host: &str, port: u16, user: &str, shares: Vec<String>) -> Client {
         shared_directories: shares,
         accept_children: false,
         version: soulseek_rs::ClientVersion::default(),
+        search_limits: soulseek_rs::SearchLimits::default(),
         own_profile: soulseek_rs::OwnProfile::default(),
     });
     client.connect().expect("peer connect");

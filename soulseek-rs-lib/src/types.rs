@@ -100,20 +100,64 @@ pub const MAX_SEARCH_FILES: usize = 10_000;
 /// peer has plenty.
 pub const MAX_SEARCH_REPLY_FILES: usize = 300;
 
+/// How much a search asks of us and of the network.
+///
+/// What one of our own searches keeps, what a reply to somebody else's
+/// carries, and how fast we answer those. The defaults are the `MAX_SEARCH_*` constants and no
+/// throttle, which is slskd's `FileLimit`, `ResponseLimit` and
+/// `throttling.search.incoming` at their stock values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    /// Responses one of our searches keeps before dropping the rest.
+    pub max_responses: usize,
+    /// Files one of our searches keeps across all its responses.
+    pub max_files: usize,
+    /// Files one reply to a peer's search carries at most.
+    pub reply_files: usize,
+    /// Searches from the network answered per second, the surplus dropped;
+    /// `None` answers every one (a parent's still fall under the
+    /// distributed network's own budget).
+    pub incoming_per_second: Option<u32>,
+}
+
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self {
+            max_responses: MAX_SEARCH_RESPONSES,
+            max_files: MAX_SEARCH_FILES,
+            reply_files: MAX_SEARCH_REPLY_FILES,
+            incoming_per_second: None,
+        }
+    }
+}
+
 impl Search {
-    /// Store one peer's response, unless this search already holds enough.
-    ///
-    /// The last accepted response may carry the total past
-    /// [`MAX_SEARCH_FILES`]; responses are kept whole rather than truncated.
+    /// Store one peer's response, unless this search already holds enough,
+    /// by the default [`SearchLimits`].
     ///
     /// Returns whether the response was kept.
     pub fn accept(&mut self, result: SearchResult) -> bool {
+        self.accept_within(result, &SearchLimits::default())
+    }
+
+    /// Store one peer's response, unless this search already holds
+    /// `limits.max_responses` of them or `limits.max_files` files.
+    ///
+    /// The last accepted response may carry the total past `max_files`;
+    /// responses are kept whole rather than truncated.
+    ///
+    /// Returns whether the response was kept.
+    pub fn accept_within(
+        &mut self,
+        result: SearchResult,
+        limits: &SearchLimits,
+    ) -> bool {
         // ponytail: counts files linearly per call — bounded by the response
         // cap; a running total would mean a new pub field on Search.
         let files: usize =
             self.results.iter().map(|result| result.files.len()).sum();
-        let kept = self.results.len() < MAX_SEARCH_RESPONSES
-            && files < MAX_SEARCH_FILES;
+        let kept = self.results.len() < limits.max_responses
+            && files < limits.max_files;
         if kept {
             self.results.push(result);
         }

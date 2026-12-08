@@ -14,6 +14,7 @@ fn build_search_response_matches_shares_and_echoes_token() {
 
     let response = build_search_response(
         &shares,
+        crate::types::MAX_SEARCH_REPLY_FILES,
         "bob",
         "me",
         99,
@@ -35,6 +36,7 @@ fn build_search_response_matches_shares_and_echoes_token() {
     assert!(
         build_search_response(
             &shares,
+            crate::types::MAX_SEARCH_REPLY_FILES,
             "bob",
             "me",
             1,
@@ -131,6 +133,7 @@ fn a_file_the_server_excludes_is_left_out_of_a_reply() {
     assert!(
         build_search_response(
             &shares,
+            crate::types::MAX_SEARCH_REPLY_FILES,
             "bob",
             "me",
             1,
@@ -146,6 +149,7 @@ fn a_file_the_server_excludes_is_left_out_of_a_reply() {
     assert!(
         build_search_response(
             &shares,
+            crate::types::MAX_SEARCH_REPLY_FILES,
             "bob",
             "me",
             1,
@@ -162,6 +166,7 @@ fn a_file_the_server_excludes_is_left_out_of_a_reply() {
     assert!(
         build_search_response(
             &shares,
+            crate::types::MAX_SEARCH_REPLY_FILES,
             "bob",
             "me",
             1,
@@ -182,6 +187,7 @@ fn a_file_the_server_excludes_is_left_out_of_a_reply() {
     assert!(
         build_search_response(
             &shares,
+            crate::types::MAX_SEARCH_REPLY_FILES,
             "bob",
             "me",
             1,
@@ -196,4 +202,89 @@ fn a_file_the_server_excludes_is_left_out_of_a_reply() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_search_keeps_what_its_own_limits_allow() {
+    let limits = crate::types::SearchLimits {
+        max_responses: 3,
+        max_files: 5,
+        ..Default::default()
+    };
+    let mut search = Search {
+        token: 1,
+        results: Vec::new(),
+    };
+    assert!(search.accept_within(peer_files(1), &limits));
+    assert!(search.accept_within(peer_files(1), &limits));
+    assert!(search.accept_within(peer_files(1), &limits));
+    assert!(
+        !search.accept_within(peer_files(1), &limits),
+        "a fourth response is over the response limit"
+    );
+
+    let mut search = Search {
+        token: 1,
+        results: Vec::new(),
+    };
+    assert!(search.accept_within(peer_files(5), &limits));
+    assert!(
+        !search.accept_within(peer_files(1), &limits),
+        "five files fill a search that keeps five"
+    );
+}
+
+#[test]
+fn a_reply_carries_no_more_files_than_the_reply_limit() {
+    let dir = std::env::temp_dir()
+        .join(format!("soulseek-replylimit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..6 {
+        std::fs::write(dir.join(format!("probe_{i}.bin")), b"x").unwrap();
+    }
+    let shares = Shares::scan(&dir).unwrap();
+    let reply = |limit| {
+        let message = build_search_response(
+            &shares,
+            limit,
+            "bob",
+            "me",
+            1,
+            "probe",
+            true,
+            0,
+            0,
+            &[],
+        )
+        .expect("matches");
+        let mut decoded =
+            crate::message::Message::new_with_data(message.get_buffer());
+        decoded.set_pointer(8);
+        SearchResult::new_from_message(&mut decoded)
+            .unwrap()
+            .files
+            .len()
+    };
+    assert_eq!(reply(4), 4);
+    assert_eq!(reply(100), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_incoming_throttle_answers_its_budget_each_second_and_drops_the_rest() {
+    let mut ctx = ClientContext::new();
+    let now = Instant::now();
+    assert!(
+        (0..100).all(|_| ctx.admit_incoming_search(now)),
+        "no throttle by default"
+    );
+
+    ctx.search_limits.incoming_per_second = Some(2);
+    let answered = (0..10).filter(|_| ctx.admit_incoming_search(now)).count();
+    assert_eq!(answered, 2);
+    assert!(
+        ctx.admit_incoming_search(now + Duration::from_secs(1)),
+        "the next second has its own budget"
+    );
 }

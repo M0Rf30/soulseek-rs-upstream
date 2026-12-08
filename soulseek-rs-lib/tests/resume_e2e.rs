@@ -69,6 +69,7 @@ impl Subject {
             shared_directories: Vec::new(),
             accept_children: false,
             version: ClientVersion::default(),
+            search_limits: soulseek_rs::SearchLimits::default(),
             own_profile: soulseek_rs::OwnProfile::default(),
         });
         client.connect().expect("connect subject");

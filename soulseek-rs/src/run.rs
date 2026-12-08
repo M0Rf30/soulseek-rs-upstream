@@ -274,6 +274,7 @@ fn context(
             shared_directories: shared_directories(resolved, out),
             accept_children: resolved.accept_children,
             version: ClientVersion::REFERENCE_CLIENT,
+            search_limits: soulseek_rs::SearchLimits::default(),
             own_profile: soulseek_rs::OwnProfile::default(),
         },
         download_dir,
@@ -470,6 +471,7 @@ fn run_default_tui(
             shared_directories: shared_directories.clone(),
             accept_children,
             version: ClientVersion::REFERENCE_CLIENT,
+            search_limits: soulseek_rs::SearchLimits::default(),
             own_profile: soulseek_rs::OwnProfile::default(),
         };
 

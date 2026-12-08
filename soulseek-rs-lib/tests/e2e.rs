@@ -138,6 +138,7 @@ impl TestServer {
             shared_directories: Vec::new(),
             accept_children: false,
             version: ClientVersion::default(),
+            search_limits: soulseek_rs::SearchLimits::default(),
             own_profile: soulseek_rs::OwnProfile::default(),
         }
     }
@@ -2407,6 +2408,64 @@ fn a_peer_asking_about_us_reads_our_profile_and_sees_it_change() {
     ask(&|info| {
         info.description == "now with less" && info.picture_bytes.is_none()
     });
+    let _ = std::fs::remove_dir_all(share_dir);
+}
+
+#[test]
+fn the_reply_limit_and_the_incoming_throttle_apply_to_searches_from_the_network()
+ {
+    let server = server_or_skip!();
+    let share_dir = unique_download_dir();
+    for i in 0..12 {
+        std::fs::write(share_dir.join(format!("limit_probe_{i:02}.bin")), b"x")
+            .unwrap();
+    }
+    let (sharer, searcher) = sharer_and_searcher(
+        &server,
+        &share_dir,
+        "e2e_limit_sharer",
+        "e2e_limit_searcher",
+    );
+
+    // Five files per reply.
+    sharer.set_search_limits(soulseek_rs::SearchLimits {
+        reply_files: 5,
+        ..Default::default()
+    });
+    let _ = searcher.search("limit_probe", Duration::from_secs(2));
+    let reply = reply_from(&searcher, "limit_probe", "e2e_limit_sharer")
+        .expect("the sharer answers");
+    assert_eq!(reply.files.len(), 5);
+
+    // One answered search a second: a burst of six leaves most unanswered.
+    sharer.set_search_limits(soulseek_rs::SearchLimits {
+        incoming_per_second: Some(1),
+        ..Default::default()
+    });
+    let queries: Vec<String> =
+        (0..6).map(|i| format!("limit_probe_{i:02}")).collect();
+    for query in &queries {
+        let _ = searcher.search(query, Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let answered = queries
+        .iter()
+        .filter(|query| {
+            searcher
+                .get_search_results(query)
+                .iter()
+                .any(|result| result.username == "e2e_limit_sharer")
+        })
+        .count();
+    assert!(answered >= 1, "the budget is not zero");
+    assert!(answered < 6, "the burst was throttled, {answered} answered");
+
+    // Lifted, everything is answered again.
+    sharer.set_search_limits(soulseek_rs::SearchLimits::default());
+    let _ = searcher.search("limit_probe_07", Duration::from_secs(2));
+    assert!(
+        reply_from(&searcher, "limit_probe_07", "e2e_limit_sharer").is_some()
+    );
     let _ = std::fs::remove_dir_all(share_dir);
 }
 
@@ -5639,6 +5698,7 @@ fn phrases_the_server_excludes_are_kept_for_our_replies() {
         shared_directories: Vec::new(),
         accept_children: false,
         version: ClientVersion::default(),
+        search_limits: soulseek_rs::SearchLimits::default(),
         own_profile: soulseek_rs::OwnProfile::default(),
     });
     client.connect().expect("connect to stub");
@@ -6656,6 +6716,7 @@ fn a_dropped_client_has_released_its_listener_port_when_drop_returns() {
             shared_directories: Vec::new(),
             accept_children: false,
             version: ClientVersion::default(),
+            search_limits: soulseek_rs::SearchLimits::default(),
             own_profile: soulseek_rs::OwnProfile::default(),
         });
         client.connect().expect("bind the listener");
@@ -6684,6 +6745,7 @@ fn a_cancelled_client_never_binds_its_port() {
         shared_directories: Vec::new(),
         accept_children: false,
         version: ClientVersion::default(),
+        search_limits: soulseek_rs::SearchLimits::default(),
         own_profile: soulseek_rs::OwnProfile::default(),
     });
 
@@ -6710,6 +6772,7 @@ fn a_cancel_ends_a_login_waiting_for_its_verdict_and_nothing_follows_it() {
         shared_directories: Vec::new(),
         accept_children: false,
         version: ClientVersion::default(),
+        search_limits: soulseek_rs::SearchLimits::default(),
         own_profile: soulseek_rs::OwnProfile::default(),
     });
     client.connect().expect("start the session");

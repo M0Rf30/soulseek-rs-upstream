@@ -1124,6 +1124,7 @@ fn main() {
         shared_directories: vec![share_dir.display().to_string()],
         accept_children: cfg.children > 0,
         version: ClientVersion::default(),
+        search_limits: soulseek_rs::SearchLimits::default(),
         own_profile: soulseek_rs::OwnProfile::default(),
     });
     drop(reserved);
