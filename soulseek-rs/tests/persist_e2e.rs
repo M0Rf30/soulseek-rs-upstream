@@ -21,6 +21,7 @@ fn download_entry(filename: &str, status: DownloadStatus) -> DownloadEntry {
             sender: std::sync::mpsc::channel().0,
             queue_position: None,
             metadata: DownloadMetadata::default(),
+            delivery: soulseek_rs::Delivery::default(),
         },
         receiver: None,
     }

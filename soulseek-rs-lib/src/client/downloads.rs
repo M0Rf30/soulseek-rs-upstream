@@ -3,6 +3,7 @@ use super::{
     Receiver, Result, RwLock, RwLockExt, Sender, error, info, mpsc,
     next_download_token,
 };
+use crate::download_sink::{Delivery, DownloadOptions};
 use crate::peer::part_path_of;
 
 impl Client {
@@ -117,6 +118,35 @@ impl Client {
         download_directory: String,
         metadata: DownloadMetadata,
     ) -> Result<(Download, Receiver<DownloadStatus>)> {
+        self.download_with_options(
+            filename,
+            username,
+            size,
+            DownloadOptions {
+                metadata,
+                ..DownloadOptions::to_dir(download_directory)
+            },
+        )
+    }
+
+    /// Queue a download with every option: where the bytes go (a directory
+    /// or a [`DownloadSink`](crate::DownloadSink)), the offset to start at,
+    /// and whether to resume or overwrite earlier bytes.
+    ///
+    /// A sink download reports completion as
+    /// [`DownloadStatus::Completed`] after the sink's `finish` returned.
+    ///
+    /// # Errors
+    /// [`SoulseekRs::LockPoisoned`] when the client's state is unusable.
+    pub fn download_with_options(
+        &self,
+        filename: String,
+        username: String,
+        size: u64,
+        options: DownloadOptions,
+    ) -> Result<(Download, Receiver<DownloadStatus>)> {
+        let (delivery, download_directory, metadata) =
+            Delivery::from_options(options);
         info!("[client] Downloading {} from {}", filename, username);
 
         let token = next_download_token();
@@ -136,6 +166,7 @@ impl Client {
             sender: download_sender,
             queue_position: None,
             metadata,
+            delivery,
         };
 
         let mut context = self.context.write_safe()?;

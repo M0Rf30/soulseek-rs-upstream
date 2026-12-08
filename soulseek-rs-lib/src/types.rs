@@ -198,6 +198,11 @@ pub struct Download {
     pub sender: Sender<DownloadStatus>,
     pub queue_position: Option<u32>,
     pub metadata: DownloadMetadata,
+    /// Where the bytes go and where they start. Built from
+    /// [`DownloadOptions`](crate::DownloadOptions) by
+    /// [`Client::download_with_options`](crate::Client::download_with_options);
+    /// `Delivery::default()` is a plain directory download.
+    pub delivery: crate::download_sink::Delivery,
 }
 
 impl Download {

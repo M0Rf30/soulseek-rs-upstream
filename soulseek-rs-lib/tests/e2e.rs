@@ -27,7 +27,8 @@ use soulseek_rs::message::distributed;
 use soulseek_rs::message::server::MessageFactory;
 use soulseek_rs::{
     Client, ClientEvent, ClientSettings, ClientVersion, ConnectionType,
-    DownloadStatus, PeerAddress, SessionLoss, SoulseekRs, UploadStatus,
+    DownloadOptions, DownloadSink, DownloadStatus, PeerAddress, SessionLoss,
+    SoulseekRs, UploadStatus,
 };
 
 /// Only one test at a time may drive a server.
@@ -1103,6 +1104,126 @@ fn a_download_speed_limit_paces_a_transfer_until_it_is_lifted() {
         content
     );
     let _ = std::fs::remove_dir_all(&download_dir);
+}
+
+/// A sink that keeps what it is handed in memory, and how it ended.
+#[derive(Default)]
+struct Captured {
+    writes: Vec<(u64, Vec<u8>)>,
+    ended: Option<&'static str>,
+}
+
+struct CapturingSink(std::sync::Arc<std::sync::Mutex<Captured>>);
+
+impl DownloadSink for CapturingSink {
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.0.lock().unwrap().writes.push((offset, buf.to_vec()));
+        Ok(())
+    }
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap().ended = Some("finish");
+        Ok(())
+    }
+    fn abort(&mut self) {
+        self.0.lock().unwrap().ended = Some("abort");
+    }
+}
+
+#[test]
+fn a_sink_receives_the_bytes_from_the_offset_it_asked_for() {
+    let server = server_or_skip!();
+    let listen_port = free_port().expect("free listen port");
+    let mut client = Client::with_settings(server.listening_settings(
+        "e2e_sinkpeer_dl",
+        "pw",
+        listen_port,
+    ));
+    client.connect().expect("connect");
+    assert!(client.login().expect("login"));
+
+    let filename = "sunk.mp3";
+    let content: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let offset = 1234u64;
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let cfg = MockUpload {
+        listen_addr: format!("127.0.0.1:{listen_port}"),
+        peer_username: "e2e_sinkpeer".to_string(),
+        filename: filename.to_string(),
+        content: content.clone(),
+        token: 454_545,
+        ready: ready_tx,
+        token_delay: Duration::ZERO,
+    };
+    let uploader = std::thread::spawn(move || run_mock_uploader(&cfg));
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mock uploader P connection");
+
+    let captured =
+        std::sync::Arc::new(std::sync::Mutex::new(Captured::default()));
+    let (_download, status_rx) = client
+        .download_with_options(
+            filename.to_string(),
+            "e2e_sinkpeer".to_string(),
+            content.len() as u64,
+            DownloadOptions {
+                start_offset: Some(offset),
+                ..DownloadOptions::to_sink(Box::new(CapturingSink(
+                    captured.clone(),
+                )))
+            },
+        )
+        .expect("start download");
+
+    assert!(
+        wait_for_completion(&client, &status_rx, Duration::from_secs(20)),
+        "the download should reach Completed"
+    );
+    let asked_for =
+        uploader.join().expect("uploader thread").expect("uploader");
+    assert_eq!(
+        asked_for, offset,
+        "the peer was asked to start at the offset"
+    );
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.ended, Some("finish"));
+    let mut next = offset;
+    let mut received = Vec::new();
+    for (at, bytes) in &captured.writes {
+        assert_eq!(*at, next, "writes are contiguous from the offset");
+        next += bytes.len() as u64;
+        received.extend_from_slice(bytes);
+    }
+    assert_eq!(received, content[offset as usize..]);
+}
+
+#[test]
+fn a_sink_is_aborted_when_its_download_fails_before_any_transfer() {
+    let server = server_or_skip!();
+    let mut client =
+        Client::with_settings(server.settings("e2e_sinkcancel_dl", "pw"));
+    client.connect().expect("connect");
+    assert!(client.login().expect("login"));
+
+    let captured =
+        std::sync::Arc::new(std::sync::Mutex::new(Captured::default()));
+    let (_download, _status_rx) = client
+        .download_with_options(
+            "never.mp3".to_string(),
+            "e2e_nobody_sink".to_string(),
+            10,
+            DownloadOptions::to_sink(Box::new(CapturingSink(captured.clone()))),
+        )
+        .expect("start download");
+    assert!(wait_for(|| {
+        client
+            .get_all_downloads()
+            .iter()
+            .any(|d| d.status.is_terminal())
+    }));
+    assert!(wait_for(|| captured.lock().unwrap().ended.is_some()));
+    assert_eq!(captured.lock().unwrap().ended, Some("abort"));
 }
 
 fn cancel_mid_transfer(peer_username: &str, stall_after: Option<usize>) {

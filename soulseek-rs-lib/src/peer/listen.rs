@@ -494,6 +494,7 @@ mod tests {
             sender: mpsc::channel().0,
             queue_position: None,
             metadata: DownloadMetadata::default(),
+            delivery: crate::download_sink::Delivery::default(),
         }
     }
 

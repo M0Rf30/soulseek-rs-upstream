@@ -440,6 +440,7 @@ mod tests {
             sender,
             queue_position: None,
             metadata: soulseek_rs::types::DownloadMetadata::default(),
+            delivery: soulseek_rs::Delivery::default(),
         }
     }
 

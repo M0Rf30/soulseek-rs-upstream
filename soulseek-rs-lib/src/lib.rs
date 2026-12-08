@@ -9,6 +9,7 @@
 pub(crate) mod actor;
 pub mod client;
 pub(crate) mod dispatcher;
+mod download_sink;
 pub(crate) mod download_store;
 pub mod error;
 pub mod message;
@@ -33,6 +34,9 @@ pub mod prelude {
 // Re-export commonly used types
 pub use actor::server_actor::{PeerAddress, UserMessage};
 pub use client::{CancelHandle, Client, ClientEvent, ClientSettings};
+pub use download_sink::{
+    Delivery, DownloadOptions, DownloadSink, DownloadTarget, RetryPolicy,
+};
 pub use error::{Result, SoulseekRs};
 pub use message::peer::{SharedDirectory, SharedFileEntry};
 pub use peer::{ConnectionType, ParseConnectionTypeError};

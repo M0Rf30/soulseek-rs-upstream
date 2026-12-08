@@ -13,8 +13,12 @@ pub struct DownloadStore {
     events: EventHub,
 }
 
-/// Tell the subscribers where `download` stands.
+/// Tell the subscribers where `download` stands. A download that has ended
+/// without a transfer ever taking its sink lets the sink know.
 fn announce(events: &EventHub, download: &Download) {
+    if download.is_finished() {
+        download.delivery.release();
+    }
     events.emit(|| ClientEvent::Download {
         username: download.username.clone(),
         filename: download.filename.clone(),
@@ -387,8 +391,13 @@ impl DownloadStore {
     /// Returns whether anything was removed.
     pub fn remove_by_file(&mut self, username: &str, filename: &str) -> bool {
         let before = self.downloads.len();
-        self.downloads
-            .retain(|d| !(d.username == username && d.filename == filename));
+        self.downloads.retain(|d| {
+            let remove = d.username == username && d.filename == filename;
+            if remove {
+                d.delivery.release();
+            }
+            !remove
+        });
         self.downloads.len() != before
     }
 
@@ -460,6 +469,7 @@ mod tests {
             sender: mpsc::channel().0,
             queue_position: None,
             metadata: DownloadMetadata::default(),
+            delivery: crate::download_sink::Delivery::default(),
         }
     }
 
@@ -1031,5 +1041,40 @@ mod tests {
 
         assert!(!stale.exists(), "no download would ever pick it up again");
         clean_up(&stale);
+    }
+
+    #[test]
+    fn a_sink_no_transfer_took_is_aborted_when_its_download_ends() {
+        use crate::download_sink::{Delivery, DownloadOptions, DownloadSink};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counting(std::sync::Arc<AtomicUsize>);
+        impl DownloadSink for Counting {
+            fn write_at(&mut self, _: u64, _: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn finish(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn abort(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let aborts = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut store = DownloadStore::new();
+        let mut download = make_download(1, DownloadStatus::Queued);
+        download.delivery = Delivery::from_options(DownloadOptions::to_sink(
+            Box::new(Counting(aborts.clone())),
+        ))
+        .0;
+        // The caller's own copy of the download outlives the store's row.
+        let caller_copy = download.clone();
+        store.add(download);
+
+        store.fail_queued("peer", "gone");
+        assert_eq!(aborts.load(Ordering::SeqCst), 1);
+        store.fail_queued("peer", "gone again");
+        assert_eq!(aborts.load(Ordering::SeqCst), 1, "once is enough");
+        drop(caller_copy);
     }
 }

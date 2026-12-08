@@ -371,6 +371,7 @@ fn rebuild(dto: DownloadDto, sender: Sender<DownloadStatus>) -> Download {
         sender,
         queue_position: dto.queue_position,
         metadata,
+        delivery: soulseek_rs::Delivery::default(),
     }
 }
 

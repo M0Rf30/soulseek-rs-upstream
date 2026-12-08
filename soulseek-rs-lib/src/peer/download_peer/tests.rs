@@ -29,6 +29,7 @@ fn download_into(dir: &std::path::Path, size: u64) -> Download {
         sender: mpsc::channel().0,
         queue_position: None,
         metadata: DownloadMetadata::default(),
+        delivery: crate::download_sink::Delivery::default(),
     }
 }
 
@@ -402,7 +403,11 @@ fn cancellation_while_a_complete_transfer_is_paused_discards_its_part() {
     let worker_download = download.clone();
 
     let worker = std::thread::spawn(move || {
-        DownloadPeer::finish_transfer(&worker_context, &worker_download, part)
+        DownloadPeer::finish_transfer(
+            &worker_context,
+            &worker_download,
+            super::Output::Part(part),
+        )
     });
 
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -521,4 +526,187 @@ fn test_extract_filename_from_path() {
         "michel test file.mp3"
     );
     assert_eq!(extract_filename_from_path("file.mp3"), "file.mp3");
+}
+
+use super::Output;
+use crate::download_sink::{
+    Delivery, DownloadOptions, DownloadSink, RetryPolicy,
+};
+use std::sync::Mutex;
+
+/// What a sink was told, in order.
+#[derive(Default)]
+struct Log(Mutex<Vec<String>>);
+
+struct Recording(Arc<Log>);
+
+impl DownloadSink for Recording {
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.0
+            .0
+            .lock()
+            .unwrap()
+            .push(format!("write {offset} {}", String::from_utf8_lossy(buf)));
+        Ok(())
+    }
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.0.0.lock().unwrap().push("finish".to_string());
+        Ok(())
+    }
+    fn abort(&mut self) {
+        self.0.0.lock().unwrap().push("abort".to_string());
+    }
+}
+
+fn sink_download(
+    size: u64,
+    start_offset: Option<u64>,
+    retry: RetryPolicy,
+    log: &Arc<Log>,
+) -> Download {
+    let mut download =
+        download_into(std::path::Path::new("/nonexistent"), size);
+    let options = DownloadOptions {
+        start_offset,
+        retry,
+        ..DownloadOptions::to_sink(Box::new(Recording(log.clone())))
+    };
+    download.delivery = Delivery::from_options(options).0;
+    download
+}
+
+fn log_of(log: &Arc<Log>) -> Vec<String> {
+    log.0.lock().unwrap().clone()
+}
+
+#[test]
+fn a_sink_is_written_at_absolute_offsets_from_the_start_offset() {
+    let log = Arc::new(Log::default());
+    let download = sink_download(10, Some(4), RetryPolicy::Resume, &log);
+    let mut output = Output::open(&download).unwrap();
+    assert_eq!(output.written(), 4, "START_DOWNLOAD asks for byte 4");
+    output.write(b"45").unwrap();
+    output.write(b"6789").unwrap();
+    assert!(output.is_complete());
+    assert_eq!(output.finish().unwrap(), "");
+    assert_eq!(log_of(&log), ["write 4 45", "write 6 6789", "finish"]);
+}
+
+#[test]
+fn overshoot_past_the_end_never_reaches_the_sink() {
+    let log = Arc::new(Log::default());
+    let download = sink_download(3, None, RetryPolicy::Resume, &log);
+    let mut output = Output::open(&download).unwrap();
+    output.write(b"abcdef").unwrap();
+    assert_eq!(output.finish().unwrap(), "");
+    assert_eq!(log_of(&log), ["write 0 abc", "finish"]);
+}
+
+#[test]
+fn overwrite_ignores_the_start_offset() {
+    let log = Arc::new(Log::default());
+    let download = sink_download(8, Some(4), RetryPolicy::Overwrite, &log);
+    assert_eq!(Output::open(&download).unwrap().written(), 0);
+}
+
+#[test]
+fn a_sink_hears_abort_when_its_transfer_ends_any_way_but_finishing() {
+    let log = Arc::new(Log::default());
+    let download = sink_download(8, None, RetryPolicy::Resume, &log);
+    let mut output = Output::open(&download).unwrap();
+    output.write(b"abc").unwrap();
+    let short = output.finish();
+    assert!(matches!(
+        short,
+        Err(DownloadError::IncompleteDownload {
+            received: 3,
+            expected: 8
+        })
+    ));
+    assert_eq!(log_of(&log), ["write 0 abc", "abort"]);
+
+    let log = Arc::new(Log::default());
+    let download = sink_download(8, None, RetryPolicy::Resume, &log);
+    Output::open(&download).unwrap().discard();
+    assert_eq!(log_of(&log), ["abort"]);
+}
+
+#[test]
+fn a_start_offset_past_the_end_fails_and_aborts_the_sink() {
+    let log = Arc::new(Log::default());
+    let download = sink_download(8, Some(9), RetryPolicy::Resume, &log);
+    assert!(Output::open(&download).is_err());
+    assert_eq!(log_of(&log), ["abort"]);
+}
+
+#[test]
+fn a_sink_is_offered_to_one_transfer_only() {
+    let log = Arc::new(Log::default());
+    let download = sink_download(8, None, RetryPolicy::Resume, &log);
+    let _first = Output::open(&download).unwrap();
+    assert!(matches!(
+        Output::open(&download),
+        Err(DownloadError::SinkUnavailable)
+    ));
+}
+
+#[test]
+fn a_sink_download_has_no_part_file_to_clean_up() {
+    let log = Arc::new(Log::default());
+    let download = sink_download(8, None, RetryPolicy::Resume, &log);
+    assert!(part_path_of(&download).is_none());
+}
+
+#[test]
+fn a_write_error_from_the_sink_fails_the_transfer() {
+    struct Broken;
+    impl DownloadSink for Broken {
+        fn write_at(&mut self, _: u64, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn finish(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn abort(&mut self) {}
+    }
+    let mut download = download_into(std::path::Path::new("/nonexistent"), 4);
+    download.delivery =
+        Delivery::from_options(DownloadOptions::to_sink(Box::new(Broken))).0;
+    let mut output = Output::open(&download).unwrap();
+    assert!(matches!(
+        output.write(b"data"),
+        Err(DownloadError::FileWriteError(_))
+    ));
+}
+
+#[test]
+fn a_directory_download_resumes_no_further_than_the_start_offset() {
+    let dir = scratch_dir("offset");
+    let mut first = PartFile::open(&download_into(&dir, 8)).unwrap();
+    first.write(b"abcdef").unwrap();
+    drop(first);
+
+    let mut download = download_into(&dir, 8);
+    download.delivery.start_offset = Some(2);
+    let mut part = PartFile::open(&download).unwrap();
+    assert_eq!(part.written, 2);
+    part.write(b"CDEFGH").unwrap();
+    assert_eq!(std::fs::read(part.finish().unwrap()).unwrap(), b"abCDEFGH");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn overwrite_starts_a_directory_download_over() {
+    let dir = scratch_dir("overwrite");
+    let mut first = PartFile::open(&download_into(&dir, 8)).unwrap();
+    first.write(b"abcd").unwrap();
+    drop(first);
+
+    let mut download = download_into(&dir, 8);
+    download.delivery.retry = RetryPolicy::Overwrite;
+    let mut part = PartFile::open(&download).unwrap();
+    assert_eq!(part.written, 0);
+    part.write(b"12345678").unwrap();
+    assert_eq!(std::fs::read(part.finish().unwrap()).unwrap(), b"12345678");
+    let _ = std::fs::remove_dir_all(dir);
 }

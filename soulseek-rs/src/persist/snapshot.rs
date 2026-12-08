@@ -130,6 +130,7 @@ mod tests {
                 sender,
                 queue_position: None,
                 metadata: DownloadMetadata::default(),
+                delivery: soulseek_rs::Delivery::default(),
             },
             receiver: None,
         }

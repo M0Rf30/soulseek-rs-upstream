@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::client::ClientContext;
+use crate::download_sink::{DownloadSink, RetryPolicy};
 use crate::message::server::MessageFactory;
 use crate::trace;
 use crate::types::{Download, DownloadStatus};
@@ -37,7 +38,12 @@ pub enum DownloadError {
     PathResolutionError(String),
     LockPoisoned,
     Cancelled,
-    IncompleteDownload { received: u64, expected: u64 },
+    IncompleteDownload {
+        received: u64,
+        expected: u64,
+    },
+    /// The download's sink was already used by an earlier transfer.
+    SinkUnavailable,
 }
 
 impl std::fmt::Display for DownloadError {
@@ -66,6 +72,9 @@ impl std::fmt::Display for DownloadError {
                 f,
                 "Incomplete download: received {received} of {expected} bytes"
             ),
+            Self::SinkUnavailable => {
+                write!(f, "The download's sink was already used")
+            }
         }
     }
 }
@@ -96,7 +105,12 @@ fn part_path(final_path: &str, download: &Download) -> String {
     format!("{final_path}.{}{PART_SUFFIX}", &digest[..8])
 }
 
+/// The `.part` file a download streams into, or `None` when it has none
+/// because its bytes go to a sink.
 pub fn part_path_of(download: &Download) -> Option<String> {
+    if download.delivery.is_sink() {
+        return None;
+    }
     resolve_download_path(download)
         .ok()
         .map(|path| part_path(&path, download))
@@ -161,14 +175,28 @@ impl PartFile {
         // A partial at or past the full size is not a resume point: nothing
         // is left to ask the peer for.
         let on_disk = fs::metadata(&path).map_or(0, |m| m.len());
-        let written = if on_disk < download.size { on_disk } else { 0 };
+        let resumable = if on_disk < download.size { on_disk } else { 0 };
+        let written = match download.delivery.retry {
+            RetryPolicy::Overwrite => 0,
+            RetryPolicy::Resume => download
+                .delivery
+                .start_offset
+                .map_or(resumable, |offset| resumable.min(offset)),
+        };
 
         let file = if written > 0 {
-            OpenOptions::new().append(true).open(&path)
+            let file = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(DownloadError::FileWriteError)?;
+            if written < on_disk {
+                file.set_len(written)
+                    .map_err(DownloadError::FileWriteError)?;
+            }
+            file
         } else {
-            File::create(&path)
-        }
-        .map_err(DownloadError::FileWriteError)?;
+            File::create(&path).map_err(DownloadError::FileWriteError)?
+        };
 
         Ok(Self {
             file,
@@ -214,6 +242,134 @@ impl PartFile {
         fs::rename(self.path, &self.final_path)
             .map_err(DownloadError::FileWriteError)?;
         Ok(self.final_path)
+    }
+}
+
+/// A sink's side of a transfer: the bytes are handed over at their absolute
+/// offset and the sink hears how it ended.
+struct SinkOutput {
+    sink: Option<Box<dyn DownloadSink>>,
+    written: u64,
+    expected: u64,
+}
+
+impl SinkOutput {
+    fn open(
+        sink: Box<dyn DownloadSink>,
+        download: &Download,
+    ) -> Result<Self, DownloadError> {
+        let start = match download.delivery.retry {
+            RetryPolicy::Overwrite => 0,
+            RetryPolicy::Resume => download.delivery.start_offset.unwrap_or(0),
+        };
+        let output = Self {
+            sink: Some(sink),
+            written: start,
+            expected: download.size,
+        };
+        if start > download.size {
+            // Dropping `output` aborts the sink.
+            return Err(DownloadError::FileWriteError(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "start offset {start} is past the end of a {} byte file",
+                    download.size
+                ),
+            )));
+        }
+        Ok(output)
+    }
+}
+
+impl Drop for SinkOutput {
+    /// Every way out that is not [`Output::finish`] leaves the sink aborted.
+    fn drop(&mut self) {
+        if let Some(mut sink) = self.sink.take() {
+            sink.abort();
+        }
+    }
+}
+
+/// Where one transfer's bytes are going.
+enum Output {
+    Part(PartFile),
+    Sink(SinkOutput),
+}
+
+impl Output {
+    fn open(download: &Download) -> Result<Self, DownloadError> {
+        if !download.delivery.is_sink() {
+            return PartFile::open(download).map(Self::Part);
+        }
+        let sink = download
+            .delivery
+            .take_sink()
+            .ok_or(DownloadError::SinkUnavailable)?;
+        SinkOutput::open(sink, download).map(Self::Sink)
+    }
+
+    /// The offset the next byte belongs at.
+    const fn written(&self) -> u64 {
+        match self {
+            Self::Part(part) => part.written,
+            Self::Sink(sink) => sink.written,
+        }
+    }
+
+    const fn is_complete(&self) -> bool {
+        match self {
+            Self::Part(part) => part.is_complete(),
+            Self::Sink(sink) => sink.written >= sink.expected,
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), DownloadError> {
+        match self {
+            Self::Part(part) => part.write(data),
+            Self::Sink(output) => {
+                let remaining = output.expected - output.written;
+                let len = remaining.min(data.len() as u64) as usize;
+                let sink = output
+                    .sink
+                    .as_mut()
+                    .ok_or(DownloadError::SinkUnavailable)?;
+                sink.write_at(output.written, &data[..len])
+                    .map_err(DownloadError::FileWriteError)?;
+                output.written += len as u64;
+                Ok(())
+            }
+        }
+    }
+
+    /// The transfer is cancelled: nothing it fetched is worth keeping.
+    fn discard(self) {
+        match self {
+            Self::Part(part) => part.discard(),
+            Self::Sink(sink) => drop(sink),
+        }
+    }
+
+    /// Complete the transfer, returning where the file now is (empty for a
+    /// sink, which keeps it somewhere the client does not know).
+    fn finish(self) -> Result<String, DownloadError> {
+        match self {
+            Self::Part(part) => part.finish(),
+            Self::Sink(mut output) => {
+                if output.written < output.expected {
+                    return Err(DownloadError::IncompleteDownload {
+                        received: output.written,
+                        expected: output.expected,
+                    });
+                }
+                if let Some(mut sink) = output.sink.take()
+                    && let Err(error) = sink.finish()
+                {
+                    sink.abort();
+                    return Err(DownloadError::FileWriteError(error));
+                }
+                Ok(String::new())
+            }
+        }
     }
 }
 
@@ -322,13 +478,13 @@ impl DownloadPeer {
         download: Download,
         stream: &mut TcpStream,
         client_context: &Arc<RwLock<ClientContext>>,
-    ) -> Result<(Download, PartFile), DownloadError> {
+    ) -> Result<(Download, Output), DownloadError> {
         Self::wait_while_paused(client_context, &download)?;
-        let part = PartFile::open(&download)?;
+        let part = Output::open(&download)?;
         stream
-            .write_all(&part.written.to_le_bytes())
+            .write_all(&part.written().to_le_bytes())
             .map_err(DownloadError::StreamWriteError)?;
-        Self::report_progress(client_context, &download, part.written, 0.0);
+        Self::report_progress(client_context, &download, part.written(), 0.0);
         Ok((download, part))
     }
 
@@ -430,7 +586,7 @@ impl DownloadPeer {
                         Self::report_progress(
                             client_context,
                             &download,
-                            part.written,
+                            part.written(),
                             speed,
                         );
                         bytes_since_last_update = 0;
@@ -504,7 +660,7 @@ impl DownloadPeer {
     fn finish_transfer(
         client_context: &Arc<RwLock<ClientContext>>,
         download: &Download,
-        part: PartFile,
+        part: Output,
     ) -> Result<String, DownloadError> {
         loop {
             let mut context = client_context
