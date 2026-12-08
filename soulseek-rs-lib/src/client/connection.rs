@@ -1,8 +1,8 @@
 use super::{
     Arc, AtomicBool, Client, ClientContext, ClientOperation, ConnectionType,
     DownloadPeer, Listen, MutexExt, Peer, PeerRegistry, Receiver, Result,
-    RwLock, RwLockExt, Sender, ServerActor, ServerMessage, Shares, SoulseekRs,
-    TcpStream, error, info, mpsc, thread, trace, warn,
+    RwLock, RwLockExt, Sender, ServerActor, ServerMessage, ShareIndex, Shares,
+    SoulseekRs, TcpStream, error, info, mpsc, thread, trace, warn,
 };
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
@@ -87,8 +87,8 @@ impl Client {
             );
             Arc::new(scanned)
         };
-        let shared_folder_count = shares.folder_count();
-        let shared_file_count = shares.file_count();
+        let (shared_folder_count, shared_file_count) =
+            ShareIndex::counts(&*shares);
         ctx.shares = shares;
         ctx.shared_directories.clone_from(&self.shared_directories);
 

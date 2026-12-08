@@ -160,15 +160,24 @@ fn the_messages_held_for_one_peer_are_capped() {
 #[test]
 fn a_listing_nobody_asked_for_is_not_kept() {
     let mut ctx = ClientContext::new();
-    ctx.store_browse_result("stranger".to_string(), Vec::new());
+    ctx.store_browse_result(
+        "stranger".to_string(),
+        crate::SharesListing::default(),
+    );
     assert!(ctx.take_browse_result("stranger").is_none());
 
     ctx.mark_browse_pending("asked");
-    ctx.store_browse_result("asked".to_string(), Vec::new());
+    ctx.store_browse_result(
+        "asked".to_string(),
+        crate::SharesListing::default(),
+    );
     assert!(ctx.take_browse_result("asked").is_some());
 
     // One request buys one answer.
-    ctx.store_browse_result("asked".to_string(), Vec::new());
+    ctx.store_browse_result(
+        "asked".to_string(),
+        crate::SharesListing::default(),
+    );
     assert!(ctx.take_browse_result("asked").is_none());
 }
 
@@ -219,7 +228,10 @@ fn the_self_descriptions_kept_are_capped() {
 fn an_answer_nobody_collects_is_dropped_in_the_end() {
     let mut ctx = ClientContext::new();
     ctx.mark_browse_pending("slow");
-    ctx.store_browse_result("slow".to_string(), Vec::new());
+    ctx.store_browse_result(
+        "slow".to_string(),
+        crate::SharesListing::default(),
+    );
     ctx.expect_folder_contents("slow", "f");
     ctx.store_folder_contents("slow".to_string(), "f".to_string(), Vec::new());
     ctx.expect_folder_contents("silent", "f");

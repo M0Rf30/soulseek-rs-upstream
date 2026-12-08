@@ -373,6 +373,7 @@ fn attach(session: Arc<TalkativeSession>) -> MainTui {
 
 fn files_from_bob(names: &[&str]) -> soulseek_rs::SearchResult {
     soulseek_rs::SearchResult {
+        locked_files: Vec::new(),
         token: 0,
         files: names
             .iter()

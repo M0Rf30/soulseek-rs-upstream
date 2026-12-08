@@ -24,11 +24,48 @@ pub fn build_file_search_response(
     speed: u32,
     queue_length: u32,
 ) -> Message {
+    build_file_search_response_with_locked(
+        own_username,
+        token,
+        files,
+        &[],
+        slots,
+        speed,
+        queue_length,
+    )
+}
+
+/// Like [`build_file_search_response`], with the files the searcher may see
+/// but not download listed as private results.
+#[must_use]
+pub fn build_file_search_response_with_locked(
+    own_username: &str,
+    token: u32,
+    files: &[FileEntry],
+    locked: &[FileEntry],
+    slots: u8,
+    speed: u32,
+    queue_length: u32,
+) -> Message {
     let mut payload = Message::new();
+    payload.write_string(own_username).write_int32(token);
+    write_entries(&mut payload, files);
     payload
-        .write_string(own_username)
-        .write_int32(token)
-        .write_int32(files.len() as u32);
+        .write_int8(slots)
+        .write_int32(speed)
+        .write_int32(queue_length)
+        .write_int32(0); // unknown
+    write_entries(&mut payload, locked); // private results
+
+    let compressed = deflate(&payload.get_data());
+    Message::new()
+        .write_int32(9)
+        .write_raw_bytes(compressed)
+        .clone()
+}
+
+fn write_entries(payload: &mut Message, files: &[FileEntry]) {
+    payload.write_int32(files.len() as u32);
     for file in files {
         payload
             .write_int8(1)
@@ -40,18 +77,6 @@ pub fn build_file_search_response(
             payload.write_int32(code).write_int32(value);
         }
     }
-    payload
-        .write_int8(slots)
-        .write_int32(speed)
-        .write_int32(queue_length)
-        .write_int32(0) // unknown
-        .write_int32(0); // number of private results
-
-    let compressed = deflate(&payload.get_data());
-    Message::new()
-        .write_int32(9)
-        .write_raw_bytes(compressed)
-        .clone()
 }
 
 pub struct FileSearchResponse;
@@ -67,6 +92,33 @@ impl MessageHandler<PeerMessage> for FileSearchResponse {
 
         let _ = sender.send(PeerMessage::FileSearchResult(file_search));
     }
+}
+
+#[test]
+fn private_results_are_read_back_as_locked_files() {
+    let open = [FileEntry {
+        name: "open\\a.mp3",
+        size: 1,
+        attribs: &[],
+    }];
+    let locked = [FileEntry {
+        name: "buddies\\b.flac",
+        size: 22,
+        attribs: &[(0, 900)],
+    }];
+    let message = build_file_search_response_with_locked(
+        "sharer", 5, &open, &locked, 1, 0, 3,
+    );
+    let mut decoded = Message::new_with_data(message.get_buffer());
+    decoded.set_pointer(8);
+    let result = SearchResult::new_from_message(&mut decoded).unwrap();
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(result.files[0].name, "open\\a.mp3");
+    assert_eq!(result.locked_files.len(), 1);
+    assert_eq!(result.locked_files[0].name, "buddies\\b.flac");
+    assert_eq!(result.locked_files[0].size, 22);
+    assert_eq!(result.locked_files[0].username, "sharer");
+    assert_eq!(result.locked_files[0].attribs.get(&0), Some(&900));
 }
 
 #[test]

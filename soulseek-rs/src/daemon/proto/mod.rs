@@ -153,6 +153,7 @@ mod tests {
         attribs.insert(0, 320);
         attribs.insert(1, 210);
         let original = SearchResult {
+            locked_files: Vec::new(),
             token: 7,
             slots: 2,
             speed: 900,

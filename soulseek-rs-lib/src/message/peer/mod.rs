@@ -15,6 +15,7 @@ mod user_info;
 // Re-export handlers
 pub use file_search_response::{
     FileEntry, FileSearchResponse, build_file_search_response,
+    build_file_search_response_with_locked,
 };
 pub use folder_contents::{
     FolderContentsRequest, FolderContentsResponseHandler,
@@ -28,7 +29,8 @@ pub use place_in_queue_response::PlaceInQueueResponse;
 pub use queue_upload::QueueUploadHandler;
 pub use shared_file_list::{
     SharedDirectory, SharedFileEntry, SharedFileListResponseHandler,
-    build_shared_file_list, parse_shared_file_list,
+    SharesListing, build_shared_file_list, build_shared_listing,
+    parse_shared_file_list, parse_shared_listing,
 };
 pub use transfer_request::TransferRequest;
 pub use transfer_response::TransferResponse;

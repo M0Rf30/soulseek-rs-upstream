@@ -706,8 +706,8 @@ impl Client {
                             &client_context,
                             &requester_key,
                             |ctx| {
-                                crate::message::peer::build_shared_file_list(
-                                    &ctx.shares.directories(),
+                                crate::message::peer::build_shared_listing(
+                                    &ctx.shares.browse_listing(&requester_key),
                                 )
                             },
                         );
@@ -736,24 +736,20 @@ impl Client {
                             &client_context,
                             &requester_key,
                             |ctx| {
-                                let dirs: Vec<_> = ctx
+                                let dirs = ctx
                                     .shares
-                                    .directories()
-                                    .into_iter()
-                                    .filter(|dir| dir.name == folder)
-                                    .collect();
+                                    .folder_contents(&requester_key, &folder)
+                                    .map(|listing| listing.directories)
+                                    .unwrap_or_default();
                                 crate::message::peer::build_folder_contents(
                                     token, &folder, &dirs,
                                 )
                             },
                         );
                     }
-                    ClientOperation::BrowseResult {
-                        username,
-                        directories,
-                    } => {
+                    ClientOperation::BrowseResult { username, listing } => {
                         if let Ok(mut ctx) = client_context.write_safe() {
-                            ctx.store_browse_result(username, directories);
+                            ctx.store_browse_result(username, listing);
                         }
                     }
                 }

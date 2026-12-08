@@ -65,6 +65,9 @@ impl Default for ClientVersion {
 pub struct SearchResult {
     pub token: u32,
     pub files: Vec<File>,
+    /// Matches the peer shows but keeps locked to us: visible, not
+    /// downloadable.
+    pub locked_files: Vec<File>,
     pub slots: u8,
     pub speed: u32,
     pub username: String,
@@ -118,6 +121,41 @@ impl Search {
     }
 }
 
+/// Read a count-prefixed run of file entries from a search response.
+fn read_files(message: &mut Message, username: &str) -> Vec<File> {
+    let n_files = message.read_int32();
+    let mut files: Vec<File> = Vec::new();
+    for _ in 0..n_files {
+        // Stop if a hostile n_files count outruns the payload, so a bogus
+        // length can't spin us into a huge allocation loop.
+        if message.get_pointer() >= message.get_size() {
+            break;
+        }
+        message.read_int8();
+        let name = message.read_string();
+        let size = message.read_int64();
+        message.read_string();
+        let n_attribs = message.read_int32();
+        let mut attribs: HashMap<u32, u32> = HashMap::new();
+
+        for _ in 0..n_attribs {
+            // Each attribute is two int32s (8 bytes); guard against a bogus
+            // count since read_int32 does not advance past the buffer end.
+            if message.get_pointer() + 8 > message.get_size() {
+                break;
+            }
+            attribs.insert(message.read_int32(), message.read_int32());
+        }
+        files.push(File {
+            username: username.to_string(),
+            name,
+            size,
+            attribs,
+        });
+    }
+    files
+}
+
 impl SearchResult {
     pub fn new_from_message(message: &mut Message) -> Result<Self> {
         let pointer = message.get_pointer();
@@ -128,42 +166,23 @@ impl SearchResult {
 
         let username = message.read_string();
         let token = message.read_int32();
-        let n_files = message.read_int32();
-        let mut files: Vec<File> = Vec::new();
-        for _ in 0..n_files {
-            // Stop if a hostile n_files count outruns the payload, so a bogus
-            // length can't spin us into a huge allocation loop.
-            if message.get_pointer() >= message.get_size() {
-                break;
-            }
-            message.read_int8();
-            let name = message.read_string();
-            let size = message.read_int64();
-            message.read_string();
-            let n_attribs = message.read_int32();
-            let mut attribs: HashMap<u32, u32> = HashMap::new();
-
-            for _ in 0..n_attribs {
-                // Each attribute is two int32s (8 bytes); guard against a bogus
-                // count since read_int32 does not advance past the buffer end.
-                if message.get_pointer() + 8 > message.get_size() {
-                    break;
-                }
-                attribs.insert(message.read_int32(), message.read_int32());
-            }
-            files.push(File {
-                username: username.clone(),
-                name,
-                size,
-                attribs,
-            });
-        }
+        let files = read_files(&mut message, &username);
         let slots = message.read_int8();
         let speed = message.read_int32();
+        // Queue length and an unknown int32 precede the private results,
+        // which an older peer leaves out.
+        let locked_files = if message.get_pointer() + 12 <= message.get_size() {
+            message.read_int32();
+            message.read_int32();
+            read_files(&mut message, &username)
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             token,
             files,
+            locked_files,
             slots,
             speed,
             username,

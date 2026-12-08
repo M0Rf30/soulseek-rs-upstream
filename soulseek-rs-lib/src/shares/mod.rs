@@ -64,6 +64,14 @@ impl Shares {
     /// their virtual paths cannot collide.
     #[must_use]
     pub fn scan_many(roots: &[PathBuf]) -> Self {
+        Self::scan_named(roots).0
+    }
+
+    /// [`scan_many`](Self::scan_many), also returning the virtual root name
+    /// each root got, or `None` for a root that was skipped.
+    #[must_use]
+    pub fn scan_named(roots: &[PathBuf]) -> (Self, Vec<Option<String>>) {
+        let mut names = Vec::with_capacity(roots.len());
         let mut files = Vec::new();
         let mut folder_count = 0;
         let mut name_uses: HashMap<String, u32> = HashMap::new();
@@ -74,6 +82,7 @@ impl Shares {
                     "Skipping unreadable shared directory {}",
                     root.display()
                 );
+                names.push(None);
                 continue;
             }
             let base = root_display_name(root);
@@ -85,9 +94,10 @@ impl Shares {
                 format!("{base} ({uses})")
             };
             scan_root(root, &name, &mut files, &mut folder_count);
+            names.push(Some(name));
         }
 
-        Self::from_files(files, folder_count)
+        (Self::from_files(files, folder_count), names)
     }
 
     fn from_files(files: Vec<SharedFile>, folder_count: usize) -> Self {
@@ -137,11 +147,18 @@ impl Shares {
     /// backslash), in the form a browse or folder listing carries.
     #[must_use]
     pub fn directories(&self) -> Vec<SharedDirectory> {
+        Self::group(self.files.iter())
+    }
+
+    /// Group `files` by virtual directory, as [`directories`](Self::directories).
+    pub(crate) fn group<'a>(
+        files: impl IntoIterator<Item = &'a SharedFile>,
+    ) -> Vec<SharedDirectory> {
         let mut by_dir: std::collections::BTreeMap<
             String,
             Vec<SharedFileEntry>,
         > = std::collections::BTreeMap::new();
-        for file in &self.files {
+        for file in files {
             let (dir, base) = file
                 .virtual_path
                 .rsplit_once('\\')

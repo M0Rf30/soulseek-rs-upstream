@@ -66,7 +66,8 @@ impl Client {
             }
             let response = match client_context.read_safe() {
                 Ok(ctx) => build_search_response(
-                    &ctx.shares,
+                    &*ctx.shares,
+                    &username,
                     &own_username,
                     token,
                     &query,

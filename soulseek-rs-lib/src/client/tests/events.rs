@@ -230,7 +230,7 @@ fn a_search_response_is_pushed_once_and_a_full_search_goes_quiet() {
 fn an_answer_nobody_asked_for_is_not_announced() {
     let mut ctx = ClientContext::new();
     let events = ctx.events.subscribe();
-    ctx.store_browse_result("eve".to_string(), Vec::new());
+    ctx.store_browse_result("eve".to_string(), crate::SharesListing::default());
     ctx.store_folder_contents("eve".to_string(), "x".to_string(), Vec::new());
     ctx.store_peer_info(
         "eve".to_string(),
@@ -241,7 +241,7 @@ fn an_answer_nobody_asked_for_is_not_announced() {
     ctx.mark_browse_pending("amy");
     ctx.expect_folder_contents("amy", "music");
     ctx.expect_peer_info("amy");
-    ctx.store_browse_result("amy".to_string(), Vec::new());
+    ctx.store_browse_result("amy".to_string(), crate::SharesListing::default());
     ctx.store_folder_contents(
         "amy".to_string(),
         "music".to_string(),

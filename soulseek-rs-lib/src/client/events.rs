@@ -56,6 +56,8 @@ pub enum ClientEvent {
     Browse {
         username: String,
         directories: Vec<SharedDirectory>,
+        /// Folders the peer shows but keeps locked to us.
+        locked_directories: Vec<SharedDirectory>,
     },
     /// A peer we asked returned one folder of its shares.
     FolderContents {

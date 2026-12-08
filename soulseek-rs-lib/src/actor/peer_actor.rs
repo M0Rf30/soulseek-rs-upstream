@@ -6,7 +6,7 @@ use crate::message::peer::{
     FileSearchResponse, FolderContentsRequest, FolderContentsResponseHandler,
     GetShareFileList, PeerInit, PlaceInQueueRequest, PlaceInQueueResponse,
     QueueUploadHandler, SharedDirectory, SharedFileListResponseHandler,
-    TransferRequest, TransferResponse, UploadDeniedHandler,
+    SharesListing, TransferRequest, TransferResponse, UploadDeniedHandler,
     UploadFailedHandler, UserInfoRequest,
 };
 use crate::message::server::MessageFactory;
@@ -51,7 +51,7 @@ pub enum PeerMessage {
     /// A peer asked to browse our shared files (they sent us code 4).
     ShareListRequested,
     /// A peer we are browsing sent us their shared-file listing (code 5).
-    ShareListReceived(Vec<SharedDirectory>),
+    ShareListReceived(SharesListing),
     /// A peer answered our `UserInfoRequest` with what it says about itself.
     UserInfoReceived(crate::message::peer::PeerInfo),
     /// A peer answered our `FolderContentsRequest` with one folder's listing.
@@ -335,10 +335,10 @@ impl PeerActor {
                     requester_key: self.peer_username(),
                 });
             }
-            PeerMessage::ShareListReceived(directories) => {
+            PeerMessage::ShareListReceived(listing) => {
                 self.forward(ClientOperation::BrowseResult {
                     username: self.peer_username(),
-                    directories,
+                    listing,
                 });
             }
             PeerMessage::UserInfoReceived(info) => {

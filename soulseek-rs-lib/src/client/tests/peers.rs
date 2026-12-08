@@ -145,7 +145,10 @@ fn protected_peers_covers_downloads_uploads_and_pending_serves() {
     assert!(protected.contains("browsed"));
     assert!(!protected.contains("done"));
 
-    context.store_browse_result("browsed".to_string(), Vec::new());
+    context.store_browse_result(
+        "browsed".to_string(),
+        crate::SharesListing::default(),
+    );
     assert!(!context.protected_peers().contains("browsed"));
 }
 

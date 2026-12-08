@@ -80,6 +80,8 @@ impl From<SearchResultDto> for SearchResult {
     fn from(dto: SearchResultDto) -> Self {
         Self {
             token: dto.token,
+            // The daemon protocol carries open files only.
+            locked_files: Vec::new(),
             slots: dto.slots,
             speed: dto.speed,
             files: dto

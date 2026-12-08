@@ -294,6 +294,19 @@ impl Client {
             .and_then(|mut ctx| ctx.take_browse_result(username))
     }
 
+    /// Like [`Client::take_browse_result`], keeping the folders the peer
+    /// shows locked to us.
+    #[must_use]
+    pub fn take_browse_listing(
+        &self,
+        username: &str,
+    ) -> Option<crate::SharesListing> {
+        self.context
+            .write_safe()
+            .ok()
+            .and_then(|mut ctx| ctx.take_browse_listing(username))
+    }
+
     /// Remove and return all private messages received since the last call.
     #[must_use]
     pub fn take_private_messages(&self) -> Vec<UserMessage> {

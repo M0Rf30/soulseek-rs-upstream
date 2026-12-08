@@ -45,6 +45,7 @@ fn peer_files(count: usize) -> SearchResult {
                 attribs: std::collections::HashMap::new(),
             })
             .collect(),
+        locked_files: Vec::new(),
         slots: 1,
         speed: 0,
         username: "bob".to_string(),

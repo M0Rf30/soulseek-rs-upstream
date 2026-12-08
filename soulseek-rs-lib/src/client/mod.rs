@@ -15,8 +15,11 @@ use crate::{
     Transfer,
     actor::{ActorSystem, peer_registry::PeerRegistry},
     error::{Result, SoulseekRs},
-    message::peer::{FileEntry, SharedDirectory, build_file_search_response},
+    message::peer::{
+        FileEntry, SharedDirectory, build_file_search_response_with_locked,
+    },
     peer::{ConnectionType, DownloadPeer, Peer, PeerMessage, listen::Listen},
+    share_index::{ShareIndex, SharesListing},
     shares::Shares,
     types::{Download, Search, SearchResult},
     utils::lock::{MutexExt, RwLockExt},
@@ -232,7 +235,8 @@ fn upload_speed(
 // call site, and a struct would only move the same list one line up.
 #[allow(clippy::too_many_arguments)]
 fn build_search_response(
-    shares: &Shares,
+    shares: &dyn ShareIndex,
+    user: &str,
     own_username: &str,
     token: u32,
     query: &str,
@@ -241,33 +245,36 @@ fn build_search_response(
     queue_length: u32,
     excluded_phrases: &[String],
 ) -> Option<crate::message::Message> {
-    let matches = shares.search(query);
-    if matches.is_empty() {
-        return None;
-    }
+    let matches =
+        shares.search(query, user, crate::types::MAX_SEARCH_REPLY_FILES);
     // A file whose path carries a phrase the server excludes (code 160) is
     // left out of the reply, the way Nicotine+ does it: the exclusion is the
     // server policing what travels the search network, and answering with one
     // anyway is what it is asking us not to do.
-    let entries: Vec<FileEntry> = matches
-        .iter()
-        .filter(|f| {
-            !path_carries_excluded_phrase(&f.virtual_path, excluded_phrases)
-        })
-        .take(crate::types::MAX_SEARCH_REPLY_FILES)
-        .map(|f| FileEntry {
-            name: &f.virtual_path,
-            size: f.size,
-            attribs: &f.attributes,
-        })
-        .collect();
-    if entries.is_empty() {
+    let entries = |locked: bool| -> Vec<FileEntry> {
+        matches
+            .iter()
+            .filter(|f| f.locked == locked)
+            .filter(|f| {
+                !path_carries_excluded_phrase(&f.virtual_path, excluded_phrases)
+            })
+            .map(|f| FileEntry {
+                name: &f.virtual_path,
+                size: f.size,
+                attribs: &f.attributes,
+            })
+            .collect()
+    };
+    let open = entries(false);
+    let locked = entries(true);
+    if open.is_empty() && locked.is_empty() {
         return None;
     }
-    Some(build_file_search_response(
+    Some(build_file_search_response_with_locked(
         own_username,
         token,
-        &entries,
+        &open,
+        &locked,
         u8::from(free_slot),
         speed,
         queue_length,
@@ -451,7 +458,7 @@ pub enum ClientOperation {
     /// A peer we are browsing returned their shared-file listing.
     BrowseResult {
         username: String,
-        directories: Vec<SharedDirectory>,
+        listing: SharesListing,
     },
     /// A direct outbound connection to this peer failed before it was
     /// established — the peer is likely firewalled, so fall back to asking the
@@ -598,7 +605,7 @@ pub struct ClientContext {
     last_served: HashMap<String, u64>,
     served_count: u64,
     /// Files we share with peers (read-only after connect).
-    pub shares: Arc<Shares>,
+    pub shares: Arc<dyn ShareIndex>,
     /// The directories the current share index was built from.
     pub shared_directories: Vec<String>,
     /// Peer listen addresses learned from GetPeerAddress responses.
@@ -624,7 +631,7 @@ pub struct ClientContext {
     brokered_uploads: HashMap<u32, BrokeredUpload>,
     /// Shared-file listings received from peers we browsed.
     /// Each with when it arrived, so one nobody collects can be dropped.
-    browse_results: HashMap<String, (Instant, Vec<SharedDirectory>)>,
+    browse_results: HashMap<String, (Instant, SharesListing)>,
     /// One-folder listings received from peers, keyed by peer and folder,
     /// each with when it arrived.
     folder_contents: HashMap<(String, String), (Instant, Vec<SharedDirectory>)>,
@@ -907,16 +914,16 @@ impl Client {
     pub fn shared_listing(&self) -> Vec<crate::message::peer::SharedDirectory> {
         self.context
             .read_safe()
-            .map(|ctx| ctx.shares.directories())
+            .map(|ctx| ctx.shares.browse_listing("").directories)
             .unwrap_or_default()
     }
 
     /// `(folders, files)` currently shared with peers.
     #[must_use]
     pub fn shared_counts(&self) -> (u32, u32) {
-        self.context.read_safe().map_or((0, 0), |ctx| {
-            (ctx.shares.folder_count(), ctx.shares.file_count())
-        })
+        self.context
+            .read_safe()
+            .map_or((0, 0), |ctx| ctx.shares.counts())
     }
 
     /// Every upload this session knows about: the ones streaming or finished,
@@ -985,13 +992,37 @@ impl Client {
             shares.folder_count(),
             roots.len()
         );
-        let folder_count = shares.folder_count();
-        let file_count = shares.file_count();
+        let (folder_count, file_count) = shares.counts();
         {
             let mut ctx = self.context.write_safe()?;
             ctx.shares = Arc::new(shares);
             ctx.shared_directories = dirs;
         }
+        self.announce_shared_counts(folder_count, file_count)
+    }
+
+    /// Serve every question about our files from `index` from now on, and
+    /// announce its [`counts`](ShareIndex::counts) to the server. Replaces
+    /// the index [`set_shared_directories`](Self::set_shared_directories)
+    /// built.
+    ///
+    /// # Errors
+    /// Returns [`SoulseekRs::NotConnected`] if the client is not connected.
+    pub fn set_share_index(&self, index: Arc<dyn ShareIndex>) -> Result<()> {
+        let (folder_count, file_count) = index.counts();
+        {
+            let mut ctx = self.context.write_safe()?;
+            ctx.shares = index;
+            ctx.shared_directories.clear();
+        }
+        self.announce_shared_counts(folder_count, file_count)
+    }
+
+    fn announce_shared_counts(
+        &self,
+        folder_count: u32,
+        file_count: u32,
+    ) -> Result<()> {
         self.server_handle
             .as_ref()
             .ok_or(SoulseekRs::NotConnected)?

@@ -14,6 +14,7 @@ pub(crate) mod download_store;
 pub mod error;
 pub mod message;
 pub(crate) mod peer;
+mod share_index;
 pub mod shares;
 pub mod types;
 mod upload_policy;
@@ -41,6 +42,10 @@ pub use download_sink::{
 pub use error::{Result, SoulseekRs};
 pub use message::peer::{SharedDirectory, SharedFileEntry};
 pub use peer::{ConnectionType, ParseConnectionTypeError};
+pub use share_index::{
+    Permission, PermissionedShares, ResolvedFile, ShareIndex, SharedFileHit,
+    SharesListing,
+};
 pub use types::{
     ClientVersion, DownloadStatus, File, Recommendation, RoomEvent, RoomInfo,
     RoomTicker, Search, SearchResult, SessionLoss, SimilarUser, Transfer,

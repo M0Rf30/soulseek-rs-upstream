@@ -35,6 +35,14 @@ pub struct SharedDirectory {
     pub files: Vec<SharedFileEntry>,
 }
 
+/// A peer's whole listing: the folders open to the asker and the ones the
+/// owner shows as locked, which the asker can see but not download from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharesListing {
+    pub directories: Vec<SharedDirectory>,
+    pub locked_directories: Vec<SharedDirectory>,
+}
+
 /// Receives a peer's `SharedFileListResponse` (peer code 5) when browsing them.
 pub struct SharedFileListResponseHandler;
 impl MessageHandler<PeerMessage> for SharedFileListResponseHandler {
@@ -42,18 +50,28 @@ impl MessageHandler<PeerMessage> for SharedFileListResponseHandler {
         5
     }
     fn handle(&self, message: &mut Message, sender: Sender<PeerMessage>) {
-        let directories = parse_shared_file_list(message);
-        let _ = sender.send(PeerMessage::ShareListReceived(directories));
+        let listing = parse_shared_listing(message);
+        let _ = sender.send(PeerMessage::ShareListReceived(listing));
     }
 }
 
 /// Build a `SharedFileListResponse` (peer code 5) from the directory listing.
 #[must_use]
 pub fn build_shared_file_list(dirs: &[SharedDirectory]) -> Message {
+    build_shared_listing(&SharesListing {
+        directories: dirs.to_vec(),
+        locked_directories: Vec::new(),
+    })
+}
+
+/// Build a `SharedFileListResponse` (peer code 5) that also lists the
+/// folders shown as locked to the asker.
+#[must_use]
+pub fn build_shared_listing(listing: &SharesListing) -> Message {
     let mut payload = Message::new();
-    write_directories(&mut payload, dirs);
+    write_directories(&mut payload, &listing.directories);
     payload.write_int32(0); // unknown
-    payload.write_int32(0); // number of private directories
+    write_directories(&mut payload, &listing.locked_directories);
 
     let compressed = deflate(&payload.get_data());
     Message::new()
@@ -68,9 +86,31 @@ pub fn build_shared_file_list(dirs: &[SharedDirectory]) -> Message {
 /// Returns an empty listing if the payload is malformed.
 #[must_use]
 pub fn parse_shared_file_list(message: &mut Message) -> Vec<SharedDirectory> {
+    parse_shared_listing(message).directories
+}
+
+/// Like [`parse_shared_file_list`], keeping the locked folders as well.
+#[must_use]
+pub fn parse_shared_listing(message: &mut Message) -> SharesListing {
     // A whole share listing is the one payload that legitimately runs large.
-    decompress_body(message, MAX_INFLATED_LISTING)
-        .map_or_else(Vec::new, |mut body| read_directories(&mut body))
+    decompress_body(message, MAX_INFLATED_LISTING).map_or_else(
+        SharesListing::default,
+        |mut body| {
+            let directories = read_directories(&mut body);
+            // An older peer ends after the public folders.
+            let locked_directories =
+                if body.get_pointer() + 8 <= body.get_size() {
+                    body.read_int32(); // unknown
+                    read_directories(&mut body)
+                } else {
+                    Vec::new()
+                };
+            SharesListing {
+                directories,
+                locked_directories,
+            }
+        },
+    )
 }
 
 /// Write a directory listing in the form both code 5 and code 37 carry.
@@ -147,6 +187,39 @@ pub fn decompress_body(
     inflate_limited(&message.get_slice(pointer, size), max_out)
         .ok()
         .map(Message::new_with_data)
+}
+
+#[test]
+fn locked_folders_travel_apart_from_the_open_ones() {
+    let dir = |name: &str, file: &str| SharedDirectory {
+        name: name.to_string(),
+        files: vec![SharedFileEntry {
+            name: file.to_string(),
+            size: 9,
+            attributes: vec![(0, 128)],
+        }],
+    };
+    let listing = SharesListing {
+        directories: vec![dir("open", "a.mp3")],
+        locked_directories: vec![dir("buddies", "b.mp3")],
+    };
+    let mut message = crate::message::framed(|m| {
+        m.write_raw_bytes(
+            build_shared_listing(&listing).get_data()[4..].to_vec(),
+        );
+    });
+    assert_eq!(parse_shared_listing(&mut message), listing);
+}
+
+#[test]
+fn a_listing_that_ends_after_the_open_folders_has_none_locked() {
+    let mut payload = Message::new();
+    write_directories(&mut payload, &[]);
+    let compressed = crate::utils::zlib::deflate(&payload.get_data());
+    let mut message = crate::message::framed(|m| {
+        m.write_raw_bytes(compressed);
+    });
+    assert_eq!(parse_shared_listing(&mut message), SharesListing::default());
 }
 
 #[test]

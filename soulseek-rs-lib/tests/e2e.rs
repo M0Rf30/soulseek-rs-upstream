@@ -27,8 +27,9 @@ use soulseek_rs::message::distributed;
 use soulseek_rs::message::server::MessageFactory;
 use soulseek_rs::{
     Client, ClientEvent, ClientSettings, ClientVersion, ConnectionType,
-    DownloadOptions, DownloadSink, DownloadStatus, PeerAddress, RefuseReason,
-    SessionLoss, SoulseekRs, UploadDecision, UploadPolicy, UploadStatus,
+    DownloadOptions, DownloadSink, DownloadStatus, PeerAddress, Permission,
+    PermissionedShares, RefuseReason, SessionLoss, SoulseekRs, UploadDecision,
+    UploadPolicy, UploadStatus,
 };
 
 /// Only one test at a time may drive a server.
@@ -2266,6 +2267,102 @@ fn a_downloader_is_told_why_the_upload_policy_refused_it() {
     );
 
     let _ = std::fs::remove_dir_all(share_dir);
+    let _ = std::fs::remove_dir_all(download_dir);
+}
+
+#[test]
+fn locked_shares_are_visible_to_everyone_and_downloadable_by_buddies_only() {
+    let server = server_or_skip!();
+    let base = unique_download_dir();
+    for (root, file) in
+        [("openroot", "song_zzq.mp3"), ("buddyroot", "rare_zzq.mp3")]
+    {
+        std::fs::create_dir_all(base.join(root)).unwrap();
+        std::fs::write(base.join(root).join(file), vec![5u8; 4096]).unwrap();
+    }
+    let (sharer, leecher) = sharer_and_searcher(
+        &server,
+        &base.join("openroot"),
+        "e2e_lock_sharer",
+        "e2e_lock_leecher",
+    );
+    let index = std::sync::Arc::new(PermissionedShares::scan(
+        &[
+            (base.join("openroot"), Permission::Public),
+            (base.join("buddyroot"), Permission::Buddy),
+        ],
+        true,
+    ));
+    sharer
+        .set_share_index(index.clone())
+        .expect("install the index");
+
+    // A stranger searches: the buddy file is listed, but as locked.
+    let _ = leecher.search("zzq", Duration::from_secs(3));
+    let reply = reply_from(&leecher, "zzq", "e2e_lock_sharer")
+        .expect("the sharer answers");
+    assert_eq!(reply.files.len(), 1);
+    assert!(reply.files[0].name.ends_with("song_zzq.mp3"));
+    assert_eq!(reply.locked_files.len(), 1);
+    assert!(reply.locked_files[0].name.ends_with("rare_zzq.mp3"));
+    let locked_path = reply.locked_files[0].name.clone();
+
+    // The browse shows the same split.
+    leecher.browse_user("e2e_lock_sharer").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let listing = loop {
+        if let Some(listing) = leecher.take_browse_listing("e2e_lock_sharer") {
+            break listing;
+        }
+        assert!(Instant::now() < deadline, "browse never arrived");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(listing.directories.len(), 1);
+    assert_eq!(listing.directories[0].name, "openroot");
+    assert_eq!(listing.locked_directories.len(), 1);
+    assert_eq!(listing.locked_directories[0].name, "buddyroot");
+
+    // Locked means not downloadable.
+    let download_dir = unique_download_dir();
+    let (_download, status_rx) = leecher
+        .download(
+            locked_path.clone(),
+            "e2e_lock_sharer".to_string(),
+            4096,
+            download_dir.display().to_string(),
+        )
+        .expect("start download");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut refusal = None;
+    while Instant::now() < deadline && refusal.is_none() {
+        if let Ok(DownloadStatus::Failed(why)) =
+            status_rx.recv_timeout(Duration::from_millis(200))
+        {
+            refusal = Some(why);
+        }
+    }
+    assert_eq!(refusal, Some(Some("File not shared.".to_string())));
+
+    // Once the sharer makes the leecher a buddy the file is open.
+    index.set_user_permission("e2e_lock_leecher", Permission::Buddy);
+    let _ = leecher.search("zzq", Duration::from_secs(3));
+    let reply = reply_from(&leecher, "zzq", "e2e_lock_sharer").unwrap();
+    assert!(reply.locked_files.is_empty());
+    assert_eq!(reply.files.len(), 2);
+    let (_download, status_rx) = leecher
+        .download(
+            locked_path,
+            "e2e_lock_sharer".to_string(),
+            4096,
+            download_dir.display().to_string(),
+        )
+        .expect("start download");
+    assert!(
+        wait_for_completion(&leecher, &status_rx, Duration::from_secs(25)),
+        "a buddy downloads what was locked"
+    );
+
+    let _ = std::fs::remove_dir_all(base);
     let _ = std::fs::remove_dir_all(download_dir);
 }
 

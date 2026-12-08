@@ -14,9 +14,9 @@ use super::{
     HashSet, Instant, MAX_PEER_INFOS, MAX_PENDING_PEER_MESSAGES, MAX_SEARCHES,
     MAX_USER_INFO_REQUESTS, PEER_ADDRESS_TTL, PEER_REPLY_TTL, PENDING_PEER_TTL,
     Recommendation, RoomEvent, RoomInfo, RoomTicker, RoomUserStats, Search,
-    SharedDirectory, Shares, SimilarUser, UserInfo, UserInterests, UserMessage,
-    UserPresence, UserStats, UserStatus, VecDeque, children, distributed,
-    sorted_unique,
+    SharedDirectory, Shares, SharesListing, SimilarUser, UserInfo,
+    UserInterests, UserMessage, UserPresence, UserStats, UserStatus, VecDeque,
+    children, distributed, sorted_unique,
 };
 
 impl ClientContext {
@@ -860,7 +860,7 @@ impl ClientContext {
     pub fn store_browse_result(
         &mut self,
         username: String,
-        directories: Vec<SharedDirectory>,
+        listing: SharesListing,
     ) {
         // Only a listing we asked for. A whole share listing runs to
         // megabytes, a peer can send one unprompted, and one nobody is
@@ -871,9 +871,10 @@ impl ClientContext {
         }
         self.events.emit(|| ClientEvent::Browse {
             username: username.clone(),
-            directories: directories.clone(),
+            directories: listing.directories.clone(),
+            locked_directories: listing.locked_directories.clone(),
         });
-        self.browse_results.insert(username, (now, directories));
+        self.browse_results.insert(username, (now, listing));
     }
 
     pub(crate) fn mark_browse_pending(&mut self, username: &str) {
@@ -888,9 +889,19 @@ impl ClientContext {
         &mut self,
         username: &str,
     ) -> Option<Vec<SharedDirectory>> {
+        self.take_browse_listing(username)
+            .map(|listing| listing.directories)
+    }
+
+    /// Like [`take_browse_result`](Self::take_browse_result), keeping the
+    /// folders the peer shows locked.
+    pub fn take_browse_listing(
+        &mut self,
+        username: &str,
+    ) -> Option<SharesListing> {
         self.browse_results
             .remove(username)
-            .map(|(_, directories)| directories)
+            .map(|(_, listing)| listing)
     }
 
     /// Remember that a server-brokered connection to `username` is pending under

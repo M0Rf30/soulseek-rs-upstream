@@ -185,8 +185,8 @@ impl Client {
                 let (file, policy) = match client_context.read_safe() {
                     Ok(ctx) => (
                         ctx.shares
-                            .get(&filename)
-                            .map(|file| (file.real_path.clone(), file.size)),
+                            .resolve(&requester_key, &filename)
+                            .map(|file| (file.real_path, file.size)),
                         ctx.upload_policy.clone(),
                     ),
                     Err(e) => {
