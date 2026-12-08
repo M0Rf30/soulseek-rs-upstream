@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -58,6 +58,56 @@ impl RateLimit {
     }
 }
 
+/// The cap on what uploads send, with a second figure to swap in at will.
+///
+/// One limiter serves every upload at once, so the cap is on the total. The
+/// primary and alternative limits are the two settings a "turtle mode"
+/// switches between; `None` means unlimited.
+#[derive(Default)]
+pub struct UploadSpeed {
+    limiter: Arc<RateLimit>,
+    primary: Option<u64>,
+    alternative: Option<u64>,
+    use_alternative: bool,
+}
+
+impl UploadSpeed {
+    /// The limiter the running uploads draw from.
+    pub fn limiter(&self) -> Arc<RateLimit> {
+        self.limiter.clone()
+    }
+
+    pub fn set_primary(&mut self, bytes_per_second: Option<u64>) {
+        self.primary = bytes_per_second;
+        self.apply();
+    }
+
+    pub fn set_alternative(&mut self, bytes_per_second: Option<u64>) {
+        self.alternative = bytes_per_second;
+        self.apply();
+    }
+
+    pub fn use_alternative(&mut self, on: bool) {
+        self.use_alternative = on;
+        self.apply();
+    }
+
+    /// The limit in force, in bytes per second.
+    pub const fn active(&self) -> Option<u64> {
+        if self.use_alternative {
+            self.alternative
+        } else {
+            self.primary
+        }
+    }
+
+    fn apply(&self) {
+        // The limiter reads zero as "no limit"; a cap of zero is a trickle.
+        self.limiter
+            .set(self.active().map_or(0, |limit| limit.max(1)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +157,42 @@ mod tests {
             started.elapsed() >= 2 * TICK,
             "6 kB at 20 kB/s across three takers took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_active_upload_limit_is_the_one_selected() {
+        let mut speed = UploadSpeed::default();
+        assert_eq!(speed.active(), None);
+        speed.set_primary(Some(1_000));
+        speed.set_alternative(Some(50));
+        assert_eq!(speed.active(), Some(1_000));
+        speed.use_alternative(true);
+        assert_eq!(speed.active(), Some(50));
+        speed.set_alternative(None);
+        assert_eq!(speed.active(), None, "an unset alternative is unlimited");
+        speed.use_alternative(false);
+        assert_eq!(speed.active(), Some(1_000));
+    }
+
+    #[test]
+    fn switching_limits_changes_the_pace_of_the_shared_limiter() {
+        let mut speed = UploadSpeed::default();
+        let limiter = speed.limiter();
+        speed.set_primary(Some(20_000));
+        let started = Instant::now();
+        let mut taken = 0;
+        while taken < 6_000 {
+            taken += limiter.take(4096);
+        }
+        assert!(started.elapsed() >= 2 * TICK, "the primary limit paces");
+
+        speed.set_primary(None);
+        let started = Instant::now();
+        assert_eq!(limiter.take(1 << 20), 1 << 20);
+        assert!(
+            started.elapsed() < TICK,
+            "removing the cap frees the limiter"
         );
     }
 

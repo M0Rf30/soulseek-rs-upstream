@@ -10,6 +10,18 @@ use std::time::Duration;
 use crate::message::server::MessageFactory;
 use crate::peer::ConnectionType;
 use crate::trace;
+use crate::utils::rate_limit::RateLimit;
+
+/// What a running upload shares with the rest of the client.
+#[derive(Clone, Copy)]
+pub struct Transfer<'a> {
+    /// Bytes delivered so far, for progress reporting.
+    pub bytes_sent: &'a AtomicU64,
+    /// Set to abort the stream.
+    pub cancel: &'a AtomicBool,
+    /// The cap on the bytes per second every upload together may send.
+    pub limit: &'a RateLimit,
+}
 
 /// Connect to the downloader's file listener and stream `path`'s bytes.
 ///
@@ -18,8 +30,8 @@ use crate::trace;
 /// download is matched by token), then the downloader sends an 8-byte
 /// START_DOWNLOAD offset before we stream the file.
 ///
-/// `bytes_sent` is updated as the transfer progresses, and setting `cancel`
-/// aborts the stream with an [`io::ErrorKind::Interrupted`] error. Returns the
+/// `transfer.bytes_sent` is updated as the transfer progresses, setting
+/// `transfer.cancel` aborts the stream with an [`io::ErrorKind::Interrupted`] error. Returns the
 /// bytes streamed by this call, which a resumed transfer's prefix is not.
 ///
 /// # Errors
@@ -31,11 +43,10 @@ pub fn serve_file(
     own_username: &str,
     token: u32,
     path: &Path,
-    bytes_sent: &AtomicU64,
-    cancel: &AtomicBool,
+    transfer: Transfer<'_>,
 ) -> io::Result<u64> {
     let stream = dial(host, port)?;
-    serve_direct(stream, own_username, token, path, bytes_sent, cancel)
+    serve_direct(stream, own_username, token, path, transfer)
 }
 
 /// Connect to `host:port` with the transfer deadlines applied.
@@ -81,8 +92,7 @@ pub fn serve_direct(
     own_username: &str,
     token: u32,
     path: &Path,
-    bytes_sent: &AtomicU64,
-    cancel: &AtomicBool,
+    transfer: Transfer<'_>,
 ) -> io::Result<u64> {
     let file = File::open(path)?;
     // PeerInit(F) + the 4-byte token in a single write so they coalesce.
@@ -95,7 +105,7 @@ pub fn serve_direct(
     init.extend_from_slice(&token.to_le_bytes());
     stream.write_all(&init)?;
     stream.flush()?;
-    stream_file(stream, file, path, bytes_sent, cancel)
+    stream_file(stream, file, path, transfer)
 }
 
 /// Stream `path` over a connection the downloader opened to us after the
@@ -108,22 +118,20 @@ pub fn serve_pierced(
     stream: TcpStream,
     token: u32,
     path: &Path,
-    bytes_sent: &AtomicU64,
-    cancel: &AtomicBool,
+    transfer: Transfer<'_>,
 ) -> io::Result<u64> {
     let file = File::open(path)?;
     let mut stream = with_deadlines(stream)?;
     stream.write_all(&token.to_le_bytes())?;
     stream.flush()?;
-    stream_file(stream, file, path, bytes_sent, cancel)
+    stream_file(stream, file, path, transfer)
 }
 
 fn stream_file(
     mut stream: TcpStream,
     mut file: File,
     path: &Path,
-    bytes_sent: &AtomicU64,
-    cancel: &AtomicBool,
+    transfer: Transfer<'_>,
 ) -> io::Result<u64> {
     // The downloader replies with an 8-byte START_DOWNLOAD offset first. A
     // non-zero offset means it is resuming and already holds that prefix, so
@@ -139,15 +147,31 @@ fn stream_file(
         ));
     }
     file.seek(SeekFrom::Start(offset))?;
-    bytes_sent.fetch_add(offset, Ordering::Relaxed);
+    transfer.bytes_sent.fetch_add(offset, Ordering::Relaxed);
 
+    let Transfer {
+        bytes_sent,
+        cancel,
+        limit,
+    } = transfer;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut streamed = 0u64;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let read = file.read(&mut buffer)?;
+        // Ask the limiter for what may go out now: it sleeps while the
+        // allowance of this tick is spent, and what the file or the socket
+        // did not use goes back.
+        let allowance = limit.take(buffer.len());
+        let read = match file.read(&mut buffer[..allowance]) {
+            Ok(read) => read,
+            Err(error) => {
+                limit.give_back(allowance);
+                return Err(error);
+            }
+        };
+        limit.give_back(allowance - read);
         if read == 0 {
             break;
         }
@@ -172,7 +196,8 @@ fn stream_file(
 
 #[cfg(test)]
 mod tests {
-    use super::serve_file;
+    use super::{Transfer, serve_file};
+    use crate::utils::rate_limit::RateLimit;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -227,8 +252,11 @@ mod tests {
                 "me",
                 token,
                 &path,
-                &sent_counter,
-                &cancel,
+                Transfer {
+                    bytes_sent: &sent_counter,
+                    cancel: &cancel,
+                    limit: &RateLimit::default(),
+                },
             )
         });
         (bytes_sent, uploader)
@@ -332,8 +360,11 @@ mod tests {
                 "me",
                 783,
                 &path,
-                &AtomicU64::new(0),
-                &AtomicBool::new(false),
+                Transfer {
+                    bytes_sent: &AtomicU64::new(0),
+                    cancel: &AtomicBool::new(false),
+                    limit: &RateLimit::default(),
+                },
             );
             let _ = result_tx.send(result);
         });
@@ -374,6 +405,51 @@ mod tests {
 
         let err = uploader.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_limit_paces_the_stream_and_lifting_it_mid_transfer_frees_it() {
+        let content = vec![7u8; 96 * 1024];
+        let path = scratch_file("paced", &content);
+        let dir = path.parent().unwrap().to_path_buf();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = u32::from(listener.local_addr().unwrap().port());
+        let limit = Arc::new(RateLimit::default());
+        limit.set(32 * 1024);
+
+        let uploader_limit = limit.clone();
+        let uploader = std::thread::spawn(move || {
+            serve_file(
+                "127.0.0.1",
+                port,
+                "me",
+                9,
+                &path,
+                Transfer {
+                    bytes_sent: &AtomicU64::new(0),
+                    cancel: &AtomicBool::new(false),
+                    limit: &uploader_limit,
+                },
+            )
+        });
+        let (mut stream, _) = accept_and_send_offset(&listener, 0);
+        let started = std::time::Instant::now();
+        let mut first = vec![0; 48 * 1024];
+        stream.read_exact(&mut first).unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(1000),
+            "48 KiB at 32 KiB/s took {:?}",
+            started.elapsed()
+        );
+
+        limit.set(0);
+        let lifted = std::time::Instant::now();
+        let mut rest = vec![0; 48 * 1024];
+        stream.read_exact(&mut rest).unwrap();
+        assert!(lifted.elapsed() < Duration::from_millis(800));
+        drop(stream);
+        assert_eq!(uploader.join().unwrap().unwrap(), 96 * 1024);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

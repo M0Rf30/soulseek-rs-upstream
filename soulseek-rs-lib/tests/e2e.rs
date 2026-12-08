@@ -3212,6 +3212,67 @@ fn a_file_asked_for_with_a_transfer_request_is_queued_and_served() {
 }
 
 #[test]
+fn an_upload_speed_limit_paces_what_a_peer_receives_until_it_is_lifted() {
+    let server = server_or_skip!();
+    let (share, folder) = queue_share("upload-limit", &[]);
+    let size = 320 * 1024usize;
+    std::fs::write(share.join("big.bin"), vec![5u8; size]).expect("big file");
+    let server_addr = format!("{}:{}", server.host, server.port);
+    let (sharer, listen_addr) = sharing(&server, "e2e_limit_sharer", &share);
+    sharer.set_upload_speed_limit(Some(64 * 1024));
+    sharer.set_alt_upload_speed_limit(None);
+    assert_eq!(sharer.upload_speed_limit(), Some(64 * 1024));
+
+    let mut asker_server =
+        login_raw(&server_addr, "e2e_limit_asker", "pw").expect("login");
+    let mut peer = connect_retry(&listen_addr, Duration::from_secs(5))
+        .expect("peer connection");
+    peer.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    peer.write_all(&peer_init_bytes("e2e_limit_asker", "P", 0))
+        .expect("peer init");
+    let wanted = format!("{folder}\\big.bin");
+    peer.write_all(&legacy_transfer_request(40, &wanted).get_buffer())
+        .expect("request");
+    let _queued =
+        expect_code(&mut peer, 41, Duration::from_secs(10)).expect("an answer");
+    let mut offer = expect_code(&mut peer, 40, Duration::from_secs(10))
+        .expect("the file is offered");
+    offer.set_pointer(8);
+    assert_eq!(offer.read_int32(), 1);
+    let token = offer.read_int32();
+    peer.write_all(&transfer_response(token, None).get_buffer())
+        .expect("accept");
+    let mut file =
+        open_brokered_file_connection(&mut asker_server, &listen_addr, 0)
+            .expect("file connection");
+    file.set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("read timeout");
+
+    let started = Instant::now();
+    let mut head = vec![0u8; 128 * 1024];
+    file.read_exact(&mut head).expect("the first half");
+    let capped = started.elapsed();
+    assert!(
+        capped >= Duration::from_millis(1500),
+        "128 KiB at 64 KiB/s took only {capped:?}"
+    );
+
+    sharer.use_alt_upload_speed_limit(true);
+    assert_eq!(sharer.upload_speed_limit(), None);
+    let lifted = Instant::now();
+    let mut tail = vec![0u8; size - head.len()];
+    file.read_exact(&mut tail).expect("the rest");
+    assert!(
+        lifted.elapsed() < Duration::from_millis(1500),
+        "192 KiB took {:?} with the cap lifted; capped it takes 3s",
+        lifted.elapsed()
+    );
+
+    let _ = std::fs::remove_dir_all(share);
+}
+
+#[test]
 fn the_server_answers_how_much_privilege_time_we_have() {
     let server = server_or_skip!();
     let mut client =

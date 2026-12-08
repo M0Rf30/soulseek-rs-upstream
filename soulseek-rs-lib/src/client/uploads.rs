@@ -13,6 +13,44 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 impl Client {
+    /// Cap the total speed of all uploads, in bytes per second; `None`
+    /// removes the cap. Takes effect at once, on transfers already running.
+    ///
+    /// This is the primary limit. A second one, for switching to at will, is
+    /// set with [`Client::set_alt_upload_speed_limit`] and selected with
+    /// [`Client::use_alt_upload_speed_limit`].
+    pub fn set_upload_speed_limit(&self, bytes_per_second: Option<u64>) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.upload_speed.set_primary(bytes_per_second);
+        }
+    }
+
+    /// Set the alternative upload limit, in bytes per second (`None` is
+    /// unlimited). It applies only while selected with
+    /// [`Client::use_alt_upload_speed_limit`].
+    pub fn set_alt_upload_speed_limit(&self, bytes_per_second: Option<u64>) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.upload_speed.set_alternative(bytes_per_second);
+        }
+    }
+
+    /// Switch between the primary (`false`) and alternative (`true`) upload
+    /// limits, at runtime.
+    pub fn use_alt_upload_speed_limit(&self, alternative: bool) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.upload_speed.use_alternative(alternative);
+        }
+    }
+
+    /// The upload limit in force, in bytes per second; `None` is unlimited.
+    #[must_use]
+    pub fn upload_speed_limit(&self) -> Option<u64> {
+        self.context
+            .read_safe()
+            .ok()
+            .and_then(|ctx| ctx.upload_speed.active())
+    }
+
     /// Whether the server listed `username` as privileged. Privileged peers are
     /// served before everyone else.
     #[must_use]
@@ -246,6 +284,7 @@ impl Client {
                 started: std::time::Instant::now(),
             },
         );
+        let limit = ctx.upload_speed.limiter();
         drop(ctx);
         let own = own_username.to_string();
         let real_path = job.real_path;
@@ -294,8 +333,11 @@ impl Client {
                 &own,
                 token,
                 &real_path,
-                &bytes_sent,
-                &cancel,
+                upload_peer::Transfer {
+                    bytes_sent: &bytes_sent,
+                    cancel: &cancel,
+                    limit: &limit,
+                },
             );
             Self::finish_upload(&context, token, &real_path, result);
         });
@@ -346,11 +388,12 @@ impl Client {
         if !upload.claim() {
             return;
         }
-        let Some((bytes_sent, cancel)) =
+        let Some((bytes_sent, cancel, limit)) =
             client_context.write_safe().ok().and_then(|mut ctx| {
+                let limit = ctx.upload_speed.limiter();
                 let active = ctx.active_uploads.get_mut(&upload.token)?;
                 active.started = std::time::Instant::now();
-                Some((active.bytes_sent.clone(), active.cancel.clone()))
+                Some((active.bytes_sent.clone(), active.cancel.clone(), limit))
             })
         else {
             return;
@@ -361,8 +404,11 @@ impl Client {
                 stream,
                 upload.token,
                 &upload.real_path,
-                &bytes_sent,
-                &cancel,
+                upload_peer::Transfer {
+                    bytes_sent: &bytes_sent,
+                    cancel: &cancel,
+                    limit: &limit,
+                },
             );
             Self::finish_upload(
                 &context,

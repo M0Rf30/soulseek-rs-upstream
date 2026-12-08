@@ -9,7 +9,7 @@ use crate::types::{
     SimilarUser, UserInfo, UserInterests, UserPresence, UserStats, UserStatus,
 };
 use crate::utils::logger;
-use crate::utils::rate_limit::RateLimit;
+use crate::utils::rate_limit::{RateLimit, UploadSpeed};
 use crate::{
     Transfer,
     actor::{ActorSystem, peer_registry::PeerRegistry},
@@ -583,6 +583,9 @@ pub struct ClientContext {
     poll_lookups: HashSet<String>,
     max_peers: Arc<AtomicUsize>,
     pub(crate) download_speed_limit: Arc<RateLimit>,
+    /// The cap on what all uploads together send; see
+    /// [`Client::set_upload_speed_limit`].
+    pub(crate) upload_speed: UploadSpeed,
     /// Files we share with peers (read-only after connect).
     pub shares: Arc<Shares>,
     /// The directories the current share index was built from.

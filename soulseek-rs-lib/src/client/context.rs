@@ -4,6 +4,8 @@
 //! `client`, so these methods keep reaching its private fields without any
 //! of them having to be widened for the move.
 
+use crate::utils::rate_limit::UploadSpeed;
+
 use super::{
     ActorSystem, Arc, AtomicBool, AtomicUsize, BROKER_CONNECT_TIMEOUT,
     BROWSE_PROTECT_WINDOW, ClientContext, ClientEvent, DEFAULT_MAX_PEERS,
@@ -48,6 +50,7 @@ impl ClientContext {
             poll_lookups: HashSet::new(),
             max_peers: Arc::new(AtomicUsize::new(DEFAULT_MAX_PEERS)),
             download_speed_limit: Arc::default(),
+            upload_speed: UploadSpeed::default(),
             shares: Arc::new(Shares::empty()),
             shared_directories: Vec::new(),
             peer_addresses: HashMap::new(),
