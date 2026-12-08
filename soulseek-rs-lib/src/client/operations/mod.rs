@@ -718,6 +718,8 @@ impl Client {
                             &requester_key,
                             |ctx| {
                                 crate::message::peer::build_user_info(
+                                    &ctx.profile.description,
+                                    ctx.profile.picture.as_deref(),
                                     ctx.upload_slots as u32,
                                     ctx.upload_queue.len() as u32,
                                     ctx.has_free_upload_slot(),

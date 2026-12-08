@@ -12,11 +12,11 @@ use super::{
     BROWSE_PROTECT_WINDOW, ClientContext, ClientEvent, DEFAULT_MAX_PEERS,
     DEFAULT_UPLOAD_SLOTS, DownloadStatus, DownloadStore, EventHub, HashMap,
     HashSet, Instant, MAX_PEER_INFOS, MAX_PENDING_PEER_MESSAGES, MAX_SEARCHES,
-    MAX_USER_INFO_REQUESTS, PEER_ADDRESS_TTL, PEER_REPLY_TTL, PENDING_PEER_TTL,
-    Recommendation, RoomEvent, RoomInfo, RoomTicker, RoomUserStats, Search,
-    SharedDirectory, Shares, SharesListing, SimilarUser, UserInfo,
-    UserInterests, UserMessage, UserPresence, UserStats, UserStatus, VecDeque,
-    children, distributed, sorted_unique,
+    MAX_USER_INFO_REQUESTS, OwnProfile, PEER_ADDRESS_TTL, PEER_REPLY_TTL,
+    PENDING_PEER_TTL, Recommendation, RoomEvent, RoomInfo, RoomTicker,
+    RoomUserStats, Search, SharedDirectory, Shares, SharesListing, SimilarUser,
+    UserInfo, UserInterests, UserMessage, UserPresence, UserStats, UserStatus,
+    VecDeque, children, distributed, sorted_unique,
 };
 
 impl ClientContext {
@@ -57,6 +57,7 @@ impl ClientContext {
             last_served: HashMap::new(),
             served_count: 0,
             shares: Arc::new(Shares::empty()),
+            profile: OwnProfile::default(),
             shared_directories: Vec::new(),
             peer_addresses: HashMap::new(),
             pending_peer_messages: HashMap::new(),

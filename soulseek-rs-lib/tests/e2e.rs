@@ -138,6 +138,7 @@ impl TestServer {
             shared_directories: Vec::new(),
             accept_children: false,
             version: ClientVersion::default(),
+            own_profile: soulseek_rs::OwnProfile::default(),
         }
     }
 
@@ -2364,6 +2365,49 @@ fn locked_shares_are_visible_to_everyone_and_downloadable_by_buddies_only() {
 
     let _ = std::fs::remove_dir_all(base);
     let _ = std::fs::remove_dir_all(download_dir);
+}
+
+#[test]
+fn a_peer_asking_about_us_reads_our_profile_and_sees_it_change() {
+    let server = server_or_skip!();
+    let share_dir = unique_download_dir();
+    let (sharer, asker) = sharer_and_searcher(
+        &server,
+        &share_dir,
+        "e2e_profile_owner",
+        "e2e_profile_asker",
+    );
+    sharer.set_own_profile(soulseek_rs::OwnProfile {
+        description: "lossless only".to_string(),
+        picture: Some(vec![0xAB; 1500]),
+    });
+
+    let ask =
+        |expect: &dyn Fn(&soulseek_rs::message::peer::PeerInfo) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                asker.request_peer_info("e2e_profile_owner").expect("ask");
+                std::thread::sleep(Duration::from_millis(400));
+                if let Some(info) = asker.peer_info("e2e_profile_owner")
+                    && expect(&info)
+                {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the profile never arrived");
+            }
+        };
+    ask(&|info| {
+        info.description == "lossless only" && info.picture_bytes == Some(1500)
+    });
+
+    sharer.set_own_profile(soulseek_rs::OwnProfile {
+        description: "now with less".to_string(),
+        picture: None,
+    });
+    ask(&|info| {
+        info.description == "now with less" && info.picture_bytes.is_none()
+    });
+    let _ = std::fs::remove_dir_all(share_dir);
 }
 
 #[test]
@@ -5595,6 +5639,7 @@ fn phrases_the_server_excludes_are_kept_for_our_replies() {
         shared_directories: Vec::new(),
         accept_children: false,
         version: ClientVersion::default(),
+        own_profile: soulseek_rs::OwnProfile::default(),
     });
     client.connect().expect("connect to stub");
     assert!(client.login().expect("login to stub"));
@@ -6611,6 +6656,7 @@ fn a_dropped_client_has_released_its_listener_port_when_drop_returns() {
             shared_directories: Vec::new(),
             accept_children: false,
             version: ClientVersion::default(),
+            own_profile: soulseek_rs::OwnProfile::default(),
         });
         client.connect().expect("bind the listener");
         assert_eq!(client.listen_port(), Some(port), "round {round}");
@@ -6638,6 +6684,7 @@ fn a_cancelled_client_never_binds_its_port() {
         shared_directories: Vec::new(),
         accept_children: false,
         version: ClientVersion::default(),
+        own_profile: soulseek_rs::OwnProfile::default(),
     });
 
     client.cancel_handle().cancel();
@@ -6663,6 +6710,7 @@ fn a_cancel_ends_a_login_waiting_for_its_verdict_and_nothing_follows_it() {
         shared_directories: Vec::new(),
         accept_children: false,
         version: ClientVersion::default(),
+        own_profile: soulseek_rs::OwnProfile::default(),
     });
     client.connect().expect("start the session");
     let (mut conn, _) = server.accept().expect("the client dials the server");

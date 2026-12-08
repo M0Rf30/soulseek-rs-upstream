@@ -293,6 +293,15 @@ fn path_carries_excluded_phrase(path: &str, excluded: &[String]) -> bool {
         .any(|phrase| !phrase.is_empty() && lowered.contains(phrase))
 }
 
+/// What this client tells a peer who asks about us: the text and the picture
+/// of the profile, as Nicotine+ and the official client show them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnProfile {
+    pub description: String,
+    /// The raw bytes of an image file, sent as they are.
+    pub picture: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientSettings {
     pub username: String,
@@ -313,6 +322,8 @@ pub struct ClientSettings {
     /// clients built on this library should reserve their own block of
     /// minor versions (see [`ClientVersion`]).
     pub version: ClientVersion,
+    /// The profile peers see when they ask about us.
+    pub own_profile: OwnProfile,
 }
 
 impl ClientSettings {
@@ -342,6 +353,7 @@ impl Default for ClientSettings {
             shared_directories: Vec::new(),
             accept_children: false,
             version: ClientVersion::default(),
+            own_profile: OwnProfile::default(),
         }
     }
 }
@@ -606,6 +618,8 @@ pub struct ClientContext {
     served_count: u64,
     /// Files we share with peers (read-only after connect).
     pub shares: Arc<dyn ShareIndex>,
+    /// What we answer a peer's request for our profile with.
+    pub profile: OwnProfile,
     /// The directories the current share index was built from.
     pub shared_directories: Vec<String>,
     /// Peer listen addresses learned from GetPeerAddress responses.
@@ -817,6 +831,7 @@ impl Client {
         logger::init();
         let mut context = ClientContext::for_user(&settings.username);
         context.children = children::Children::new(settings.accept_children);
+        context.profile = settings.own_profile;
         let session = SessionWatch::with_events(context.events.clone());
         Self {
             enable_listen: settings.enable_listen,
@@ -1016,6 +1031,23 @@ impl Client {
             ctx.shared_directories.clear();
         }
         self.announce_shared_counts(folder_count, file_count)
+    }
+
+    /// Change the profile peers see when they ask about us, from the next
+    /// request on.
+    pub fn set_own_profile(&self, profile: OwnProfile) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.profile = profile;
+        }
+    }
+
+    /// The profile peers currently see.
+    #[must_use]
+    pub fn own_profile(&self) -> OwnProfile {
+        self.context
+            .read_safe()
+            .map(|ctx| ctx.profile.clone())
+            .unwrap_or_default()
     }
 
     fn announce_shared_counts(

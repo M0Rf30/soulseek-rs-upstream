@@ -35,7 +35,9 @@ pub mod prelude {
 
 // Re-export commonly used types
 pub use actor::server_actor::{PeerAddress, UserMessage};
-pub use client::{CancelHandle, Client, ClientEvent, ClientSettings};
+pub use client::{
+    CancelHandle, Client, ClientEvent, ClientSettings, OwnProfile,
+};
 pub use download_sink::{
     Delivery, DownloadOptions, DownloadSink, DownloadTarget, RetryPolicy,
 };

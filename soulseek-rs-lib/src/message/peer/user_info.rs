@@ -80,17 +80,30 @@ impl MessageHandler<PeerMessage> for UserInfoResponseHandler {
     }
 }
 
-/// Build a `UserInfoResponse` (peer code 16) with no description or picture.
+/// Build a `UserInfoResponse` (peer code 16): our description, our picture if
+/// we have one, and where our upload slots stand.
 #[must_use]
 pub fn build_user_info(
+    description: &str,
+    picture: Option<&[u8]>,
     upload_slots: u32,
     queue_size: u32,
     slots_free: bool,
 ) -> Message {
-    Message::new()
-        .write_int32(16)
-        .write_string("")
-        .write_bool(false)
+    let mut message = Message::new();
+    message.write_int32(16).write_string(description);
+    match picture {
+        Some(bytes) => {
+            message
+                .write_bool(true)
+                .write_int32(bytes.len() as u32)
+                .write_raw_bytes(bytes.to_vec());
+        }
+        None => {
+            message.write_bool(false);
+        }
+    }
+    message
         .write_int32(upload_slots)
         .write_int32(queue_size)
         .write_bool(slots_free)
@@ -130,6 +143,31 @@ mod tests {
         assert_eq!(info.queue_size, 3);
         assert!(info.slots_free);
         assert_eq!(info.upload_allowed, Some(1));
+    }
+
+    /// Decode what `build_user_info` wrote, as a peer's reader would.
+    fn roundtrip(description: &str, picture: Option<&[u8]>) -> PeerInfo {
+        let built = build_user_info(description, picture, 4, 2, true);
+        parse(|m| {
+            m.write_raw_bytes(built.get_data()[4..].to_vec());
+        })
+    }
+
+    #[test]
+    fn our_description_and_picture_reach_a_peer() {
+        let info = roundtrip("I share flacs, mostly", Some(&[7; 300]));
+        assert_eq!(info.description, "I share flacs, mostly");
+        assert_eq!(info.picture_bytes, Some(300));
+        assert_eq!(info.queue_size, 2, "the fields after it line up");
+        assert!(info.slots_free);
+    }
+
+    #[test]
+    fn a_profile_without_a_picture_says_so() {
+        let info = roundtrip("", None);
+        assert_eq!(info.description, "");
+        assert_eq!(info.picture_bytes, None);
+        assert_eq!(info.upload_allowed, Some(0));
     }
 
     #[test]
