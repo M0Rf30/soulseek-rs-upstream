@@ -27,8 +27,8 @@ use soulseek_rs::message::distributed;
 use soulseek_rs::message::server::MessageFactory;
 use soulseek_rs::{
     Client, ClientEvent, ClientSettings, ClientVersion, ConnectionType,
-    DownloadOptions, DownloadSink, DownloadStatus, PeerAddress, SessionLoss,
-    SoulseekRs, UploadStatus,
+    DownloadOptions, DownloadSink, DownloadStatus, PeerAddress, RefuseReason,
+    SessionLoss, SoulseekRs, UploadDecision, UploadPolicy, UploadStatus,
 };
 
 /// Only one test at a time may drive a server.
@@ -2150,6 +2150,120 @@ fn two_real_clients_search_and_download() {
             .map_or(0, |stats| stats.average_speed);
     }
     assert!(recorded > 0, "the server should record the upload's speed");
+
+    let _ = std::fs::remove_dir_all(share_dir);
+    let _ = std::fs::remove_dir_all(download_dir);
+}
+
+/// Refuses by file name, so one share can show every reason.
+struct RefusesByName;
+
+impl UploadPolicy for RefusesByName {
+    fn decide(
+        &self,
+        user: &str,
+        ip: Option<std::net::IpAddr>,
+        virtual_path: &str,
+        size: u64,
+    ) -> UploadDecision {
+        assert_eq!(user, "e2e_policy_leecher");
+        assert!(ip.is_some(), "the peer connection has an address");
+        assert_eq!(size, 4096);
+        let name = virtual_path.rsplit('\\').next().unwrap_or(virtual_path);
+        match name {
+            "banned.bin" => UploadDecision::Refuse(RefuseReason::Banned),
+            "files.bin" => UploadDecision::Refuse(RefuseReason::TooManyFiles),
+            "megabytes.bin" => {
+                UploadDecision::Refuse(RefuseReason::TooManyMegabytes)
+            }
+            "other.bin" => UploadDecision::Refuse(RefuseReason::Other(
+                "come back later".into(),
+            )),
+            _ => UploadDecision::Accept { priority: 0 },
+        }
+    }
+}
+
+#[test]
+fn a_downloader_is_told_why_the_upload_policy_refused_it() {
+    let server = server_or_skip!();
+    let share_dir = unique_download_dir();
+    let names = [
+        "banned.bin",
+        "files.bin",
+        "megabytes.bin",
+        "other.bin",
+        "fine.bin",
+    ];
+    for name in names {
+        std::fs::write(share_dir.join(name), vec![3u8; 4096]).unwrap();
+    }
+    let (sharer, leecher) = sharer_and_searcher(
+        &server,
+        &share_dir,
+        "e2e_policy_sharer",
+        "e2e_policy_leecher",
+    );
+    sharer.set_upload_policy(std::sync::Arc::new(RefusesByName));
+
+    let _ = leecher.search("bin", Duration::from_secs(3));
+    let reply = reply_from(&leecher, "bin", "e2e_policy_sharer")
+        .expect("the sharer answers");
+    let virtual_path = |name: &str| {
+        reply
+            .files
+            .iter()
+            .find(|file| file.name.ends_with(name))
+            .map_or_else(
+                || panic!("{name} is shared"),
+                |file| file.name.clone(),
+            )
+    };
+
+    let download_dir = unique_download_dir();
+    for (name, reason) in [
+        ("banned.bin", "Banned"),
+        ("files.bin", "Too many files"),
+        ("megabytes.bin", "Too many megabytes"),
+        ("other.bin", "come back later"),
+    ] {
+        let (_download, status_rx) = leecher
+            .download(
+                virtual_path(name),
+                "e2e_policy_sharer".to_string(),
+                4096,
+                download_dir.display().to_string(),
+            )
+            .expect("start download");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last = None;
+        while Instant::now() < deadline {
+            if let Ok(DownloadStatus::Failed(why)) =
+                status_rx.recv_timeout(Duration::from_millis(200))
+            {
+                last = Some(why);
+                break;
+            }
+        }
+        assert_eq!(
+            last,
+            Some(Some(reason.to_string())),
+            "{name} is refused with the policy's reason"
+        );
+    }
+
+    let (_download, status_rx) = leecher
+        .download(
+            virtual_path("fine.bin"),
+            "e2e_policy_sharer".to_string(),
+            4096,
+            download_dir.display().to_string(),
+        )
+        .expect("start download");
+    assert!(
+        wait_for_completion(&leecher, &status_rx, Duration::from_secs(25)),
+        "an accepted request is served"
+    );
 
     let _ = std::fs::remove_dir_all(share_dir);
     let _ = std::fs::remove_dir_all(download_dir);

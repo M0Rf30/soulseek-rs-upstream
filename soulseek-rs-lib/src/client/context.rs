@@ -4,6 +4,7 @@
 //! `client`, so these methods keep reaching its private fields without any
 //! of them having to be widened for the move.
 
+use crate::upload_policy::QueueOrder;
 use crate::utils::rate_limit::UploadSpeed;
 
 use super::{
@@ -51,6 +52,10 @@ impl ClientContext {
             max_peers: Arc::new(AtomicUsize::new(DEFAULT_MAX_PEERS)),
             download_speed_limit: Arc::default(),
             upload_speed: UploadSpeed::default(),
+            upload_policy: None,
+            queue_order: QueueOrder::default(),
+            last_served: HashMap::new(),
+            served_count: 0,
             shares: Arc::new(Shares::empty()),
             shared_directories: Vec::new(),
             peer_addresses: HashMap::new(),

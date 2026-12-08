@@ -15,8 +15,12 @@ use super::{
     PeerRegistry, UploadJob,
 };
 use crate::types::{UploadInfo, UploadStatus};
+use crate::upload_policy::QueueOrder;
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// How many users' last turns round-robin ordering remembers.
+const MAX_TRACKED_TURNS: usize = 4096;
 
 /// Cap on remembered queued-upload states, so a caller that never drains
 /// them cannot grow the list without bound.
@@ -57,6 +61,8 @@ pub struct QueuedUpload {
     pub virtual_path: String,
     pub real_path: PathBuf,
     pub size: u64,
+    /// What the upload policy asked for: higher is served first.
+    pub priority: i32,
     /// Whether the server listed this user as privileged when they asked.
     pub privileged: bool,
     /// Arrival order, so the tie-break among equals is first-come.
@@ -67,26 +73,54 @@ pub struct QueuedUpload {
     pub recorded: bool,
 }
 
-/// What decides the order: donors first, then whoever asked first.
-const fn rank(job: &QueuedUpload) -> (bool, u64) {
-    (!job.privileged, job.seq)
+/// How ties within a priority and privilege tier are broken.
+#[derive(Clone, Copy)]
+pub enum Turns<'a> {
+    /// First come, first served.
+    Fifo,
+    /// Whoever was served least recently, by the serving count each user was
+    /// last served at; a user never served goes first.
+    RoundRobin(&'a HashMap<String, u64>),
+}
+
+/// What decides the order: the policy's priority, then donors, then the
+/// user whose turn it is (round-robin only), then whoever asked first.
+fn rank(
+    job: &QueuedUpload,
+    turns: Turns<'_>,
+) -> (std::cmp::Reverse<i32>, bool, u64, u64) {
+    let turn = match turns {
+        Turns::Fifo => 0,
+        Turns::RoundRobin(served) => {
+            served.get(&job.downloader).copied().unwrap_or(0)
+        }
+    };
+    (
+        std::cmp::Reverse(job.priority),
+        !job.privileged,
+        turn,
+        job.seq,
+    )
 }
 
 /// Indices of `queue` in the order they will be served.
 #[must_use]
-pub fn serve_order(queue: &[QueuedUpload]) -> Vec<usize> {
+pub fn serve_order(queue: &[QueuedUpload], turns: Turns<'_>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..queue.len()).collect();
-    order.sort_by_key(|&i| rank(&queue[i]));
+    order.sort_by_key(|&i| rank(&queue[i], turns));
     order
 }
 
 /// Which entry to serve next, or `None` when nobody is waiting.
 #[must_use]
-pub fn next_to_serve(queue: &[QueuedUpload]) -> Option<usize> {
+pub fn next_to_serve(
+    queue: &[QueuedUpload],
+    turns: Turns<'_>,
+) -> Option<usize> {
     queue
         .iter()
         .enumerate()
-        .min_by_key(|(_, job)| rank(job))
+        .min_by_key(|(_, job)| rank(job, turns))
         .map(|(index, _)| index)
 }
 
@@ -101,10 +135,11 @@ fn as_place(zero_based: usize) -> u32 {
 #[must_use]
 pub fn place_in_queue(
     queue: &[QueuedUpload],
+    turns: Turns<'_>,
     downloader: &str,
     filename: &str,
 ) -> Option<u32> {
-    serve_order(queue)
+    serve_order(queue, turns)
         .into_iter()
         .position(|i| {
             queue[i].downloader == downloader
@@ -133,6 +168,7 @@ impl ClientContext {
         filename: &str,
         real_path: std::path::PathBuf,
         size: u64,
+        priority: i32,
     ) -> bool {
         if self.is_upload_pending(downloader, filename) {
             return false;
@@ -163,6 +199,7 @@ impl ClientContext {
             virtual_path: filename.to_string(),
             real_path,
             size,
+            priority,
             privileged: self.privileged_users.contains(downloader),
             seq: self.upload_seq,
             recorded: false,
@@ -197,10 +234,12 @@ impl ClientContext {
     ) -> (Option<PeerRegistry>, Vec<UploadOffer>) {
         let mut offers = Vec::new();
         while self.has_free_upload_slot() {
-            let Some(index) = next_to_serve(&self.upload_queue) else {
+            let Some(index) = next_to_serve(&self.upload_queue, self.turns())
+            else {
                 break;
             };
             let job = self.upload_queue.remove(index);
+            self.note_served(&job.downloader);
             let token = next_token();
             offers.push(UploadOffer {
                 requester_key: job.downloader.clone(),
@@ -226,8 +265,9 @@ impl ClientContext {
         // was served between two polls — and with a small slot count that is
         // the common case, not the rare one.
         if self.upload_queue.iter().any(|job| !job.recorded) {
-            for (place, index) in
-                serve_order(&self.upload_queue).into_iter().enumerate()
+            for (place, index) in serve_order(&self.upload_queue, self.turns())
+                .into_iter()
+                .enumerate()
             {
                 let job = &mut self.upload_queue[index];
                 if job.recorded {
@@ -287,7 +327,7 @@ impl ClientContext {
     /// The peers still waiting, in the order they will be served, each carrying
     /// its own 1-based place.
     pub(super) fn queued_uploads(&self) -> Vec<UploadInfo> {
-        serve_order(&self.upload_queue)
+        serve_order(&self.upload_queue, self.turns())
             .into_iter()
             .enumerate()
             .map(|(place, index)| queued_info(&self.upload_queue[index], place))
@@ -406,7 +446,30 @@ impl ClientContext {
         downloader: &str,
         filename: &str,
     ) -> Option<u32> {
-        place_in_queue(&self.upload_queue, downloader, filename)
+        place_in_queue(&self.upload_queue, self.turns(), downloader, filename)
+    }
+
+    /// The tie-break the queue currently runs on.
+    const fn turns(&self) -> Turns<'_> {
+        match self.queue_order {
+            QueueOrder::Fifo => Turns::Fifo,
+            QueueOrder::RoundRobin => Turns::RoundRobin(&self.last_served),
+        }
+    }
+
+    /// `user` was just handed a slot: their next request goes behind
+    /// everyone who has been waiting longer for theirs.
+    fn note_served(&mut self, user: &str) {
+        if self.queue_order != QueueOrder::RoundRobin {
+            return;
+        }
+        self.served_count += 1;
+        self.last_served.insert(user.to_string(), self.served_count);
+        // Users come and go; only recent turns decide anything.
+        if self.last_served.len() > MAX_TRACKED_TURNS {
+            let floor = self.served_count - MAX_TRACKED_TURNS as u64 / 2;
+            self.last_served.retain(|_, turn| *turn > floor);
+        }
     }
 
     /// Replace the privileged set, re-ranking anyone already waiting: the list
@@ -587,6 +650,7 @@ mod tests {
             virtual_path: format!("@@share\\{user}.mp3"),
             real_path: PathBuf::from("/tmp/x.mp3"),
             size: 1,
+            priority: 0,
             privileged,
             seq,
             recorded: false,
@@ -595,14 +659,14 @@ mod tests {
 
     #[test]
     fn an_empty_queue_serves_nobody() {
-        assert_eq!(next_to_serve(&[]), None);
+        assert_eq!(next_to_serve(&[], Turns::Fifo), None);
     }
 
     #[test]
     fn equals_are_served_in_the_order_they_asked() {
         let queue = [queued("amy", false, 1), queued("bob", false, 2)];
-        assert_eq!(next_to_serve(&queue), Some(0));
-        assert_eq!(serve_order(&queue), [0, 1]);
+        assert_eq!(next_to_serve(&queue, Turns::Fifo), Some(0));
+        assert_eq!(serve_order(&queue, Turns::Fifo), [0, 1]);
     }
 
     #[test]
@@ -612,7 +676,7 @@ mod tests {
             queued("late_donor", true, 2),
         ];
         assert_eq!(
-            next_to_serve(&queue),
+            next_to_serve(&queue, Turns::Fifo),
             Some(1),
             "the donor jumps the plain user who was already waiting"
         );
@@ -625,7 +689,7 @@ mod tests {
             queued("plain", false, 2),
             queued("donor_early", true, 5),
         ];
-        let order: Vec<&str> = serve_order(&queue)
+        let order: Vec<&str> = serve_order(&queue, Turns::Fifo)
             .into_iter()
             .map(|i| queue[i].downloader.as_str())
             .collect();
@@ -635,20 +699,26 @@ mod tests {
     #[test]
     fn the_reported_place_counts_from_one() {
         let queue = [queued("amy", false, 1), queued("bob", false, 2)];
-        assert_eq!(place_in_queue(&queue, "amy", "@@share\\amy.mp3"), Some(1));
-        assert_eq!(place_in_queue(&queue, "bob", "@@share\\bob.mp3"), Some(2));
+        assert_eq!(
+            place_in_queue(&queue, Turns::Fifo, "amy", "@@share\\amy.mp3"),
+            Some(1)
+        );
+        assert_eq!(
+            place_in_queue(&queue, Turns::Fifo, "bob", "@@share\\bob.mp3"),
+            Some(2)
+        );
     }
 
     #[test]
     fn the_reported_place_reflects_being_overtaken() {
         let mut queue = vec![queued("plain", false, 1)];
         assert_eq!(
-            place_in_queue(&queue, "plain", "@@share\\plain.mp3"),
+            place_in_queue(&queue, Turns::Fifo, "plain", "@@share\\plain.mp3"),
             Some(1)
         );
         queue.push(queued("donor", true, 2));
         assert_eq!(
-            place_in_queue(&queue, "plain", "@@share\\plain.mp3"),
+            place_in_queue(&queue, Turns::Fifo, "plain", "@@share\\plain.mp3"),
             Some(2),
             "a peer that got overtaken must be told so, not left on 1"
         );
@@ -657,8 +727,14 @@ mod tests {
     #[test]
     fn a_file_nobody_queued_has_no_place() {
         let queue = [queued("amy", false, 1)];
-        assert_eq!(place_in_queue(&queue, "amy", "@@share\\other.mp3"), None);
-        assert_eq!(place_in_queue(&queue, "zoe", "@@share\\amy.mp3"), None);
+        assert_eq!(
+            place_in_queue(&queue, Turns::Fifo, "amy", "@@share\\other.mp3"),
+            None
+        );
+        assert_eq!(
+            place_in_queue(&queue, Turns::Fifo, "zoe", "@@share\\amy.mp3"),
+            None
+        );
     }
 }
 
@@ -690,7 +766,7 @@ mod context_tests {
     }
 
     fn ask(ctx: &mut ClientContext, user: &str, file: &str) {
-        ctx.enqueue_upload(user, file, PathBuf::from("/tmp/x"), 4096);
+        ctx.enqueue_upload(user, file, PathBuf::from("/tmp/x"), 4096, 0);
     }
 
     /// Who the pump offered to, by the order it offered them.
@@ -751,7 +827,8 @@ mod context_tests {
                     "amy",
                     "a.mp3",
                     PathBuf::from("/tmp/x"),
-                    4096
+                    4096,
+                    0
                 ),
                 "asking again must not add a row"
             );

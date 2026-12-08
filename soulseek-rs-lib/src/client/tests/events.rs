@@ -188,7 +188,7 @@ fn failing_and_cancelling_queued_downloads_are_pushed() {
 fn queued_and_cancelled_uploads_are_pushed() {
     let mut ctx = ClientContext::new();
     let events = ctx.events.subscribe();
-    ctx.enqueue_upload("bob", "music\\a.mp3", "/tmp/a.mp3".into(), 10);
+    ctx.enqueue_upload("bob", "music\\a.mp3", "/tmp/a.mp3".into(), 10, 0);
     ctx.upload_slots = 0;
     let _ = ctx.pump_uploads(|| 1);
     ctx.cancel_upload("bob", "music\\a.mp3");

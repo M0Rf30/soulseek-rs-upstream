@@ -328,6 +328,7 @@ fn an_offer_the_client_gave_up_on_cannot_be_accepted_but_a_live_one_can() {
             file,
             std::path::PathBuf::from("/tmp/x.mp3"),
             1,
+            0,
         );
         Client::pump_upload_queue(&ctx);
     };

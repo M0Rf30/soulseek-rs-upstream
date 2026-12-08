@@ -10,6 +10,7 @@ use super::{
     MessageFactory, PeerMessage, RwLock, RwLockExt, ServerMessage, debug,
     error, info, next_download_token, thread, trace,
 };
+use crate::upload_policy::{RefuseReason, UploadDecision};
 
 impl Client {
     pub(super) fn on_transfers(
@@ -179,35 +180,69 @@ impl Client {
                 requester_key,
                 filename,
                 transfer_token,
+                ip,
             } => {
-                let shared = match client_context.write_safe() {
-                    Ok(mut ctx) => ctx
-                        .shares
-                        .get(&filename)
-                        .map(|file| (file.real_path.clone(), file.size))
-                        .map(|(real_path, size)| {
-                            ctx.enqueue_upload(
-                                &requester_key,
-                                &filename,
-                                real_path,
-                                size,
-                            )
-                        })
-                        .is_some(),
+                let (file, policy) = match client_context.read_safe() {
+                    Ok(ctx) => (
+                        ctx.shares
+                            .get(&filename)
+                            .map(|file| (file.real_path.clone(), file.size)),
+                        ctx.upload_policy.clone(),
+                    ),
                     Err(e) => {
-                        error!("[client] QueueUpload write: {}", e);
+                        error!("[client] QueueUpload read: {}", e);
                         return;
                     }
                 };
-                let refusal = (!shared).then_some("File not shared.");
+                // The policy is the application's code: it runs with no lock
+                // held, so it cannot stall the client by being slow.
+                let decision = match (&file, policy) {
+                    (None, _) => {
+                        UploadDecision::Refuse(RefuseReason::NotShared)
+                    }
+                    (Some((_, size)), Some(policy)) => {
+                        policy.decide(&requester_key, ip, &filename, *size)
+                    }
+                    (Some(_), None) => UploadDecision::Accept { priority: 0 },
+                };
+                let refusal = match (decision, file) {
+                    (UploadDecision::Refuse(reason), _) => {
+                        Some(reason.text().to_string())
+                    }
+                    (
+                        UploadDecision::Accept { priority },
+                        Some((path, size)),
+                    ) => {
+                        match client_context.write_safe() {
+                            Ok(mut ctx) => {
+                                ctx.enqueue_upload(
+                                    &requester_key,
+                                    &filename,
+                                    path,
+                                    size,
+                                    priority,
+                                );
+                            }
+                            Err(e) => {
+                                error!("[client] QueueUpload write: {}", e);
+                                return;
+                            }
+                        }
+                        None
+                    }
+                    (UploadDecision::Accept { .. }, None) => {
+                        Some(RefuseReason::NotShared.text().to_string())
+                    }
+                };
+                let shared = refusal.is_none();
                 let answer = match transfer_token {
                     Some(token) => {
                         Some(MessageFactory::build_transfer_denial_message(
                             token,
-                            refusal.unwrap_or("Queued"),
+                            refusal.as_deref().unwrap_or("Queued"),
                         ))
                     }
-                    None => refusal.map(|reason| {
+                    None => refusal.as_deref().map(|reason| {
                         MessageFactory::build_upload_denied_message(
                             &filename, reason,
                         )

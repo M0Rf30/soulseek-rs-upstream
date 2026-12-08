@@ -50,6 +50,7 @@ fn a_clean_disconnect_keeps_queued_uploads_an_error_drops_them() {
         "@@share\\f.mp3",
         std::path::PathBuf::from("/tmp/f.mp3"),
         4096,
+        0,
     );
 
     ops.send(ClientOperation::PeerDisconnected(

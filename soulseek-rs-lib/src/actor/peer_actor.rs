@@ -422,6 +422,7 @@ impl PeerActor {
                 requester_key: username.clone(),
                 filename: transfer.filename,
                 transfer_token: Some(transfer.token),
+                ip: self.peer_ip(),
             },
             Transfer::UPLOAD => ClientOperation::UpdateDownloadTokens(
                 transfer,
@@ -520,6 +521,14 @@ impl PeerActor {
         }
     }
 
+    /// The address this peer's connection came from, when it is an IP.
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.peer
+            .read_safe()
+            .ok()
+            .and_then(|peer| peer.host.parse().ok())
+    }
+
     fn handle_incoming_queue_upload(&self, filename: String) {
         // A peer wants to download one of our shared files. Ask the
         // client (which owns the shares) to prepare the upload.
@@ -528,6 +537,7 @@ impl PeerActor {
             requester_key,
             filename,
             transfer_token: None,
+            ip: self.peer_ip(),
         }) {
             error!("[peer_actor] forward IncomingQueueUpload: {}", e);
         }

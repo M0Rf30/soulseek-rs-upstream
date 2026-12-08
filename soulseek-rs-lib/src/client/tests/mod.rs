@@ -5,6 +5,7 @@
 mod events;
 mod long_running;
 mod peers;
+mod policy;
 mod rooms;
 mod search;
 mod transfers;

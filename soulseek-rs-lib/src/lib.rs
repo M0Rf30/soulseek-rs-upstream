@@ -16,6 +16,7 @@ pub mod message;
 pub(crate) mod peer;
 pub mod shares;
 pub mod types;
+mod upload_policy;
 #[macro_use]
 pub mod utils;
 
@@ -45,4 +46,7 @@ pub use types::{
     RoomTicker, Search, SearchResult, SessionLoss, SimilarUser, Transfer,
     UploadInfo, UploadStatus, UserInfo, UserInterests, UserPresence, UserStats,
     UserStatus,
+};
+pub use upload_policy::{
+    QueueOrder, RefuseReason, UploadDecision, UploadPolicy,
 };

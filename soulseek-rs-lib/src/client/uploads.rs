@@ -8,11 +8,38 @@ use crate::actor::peer_registry::PeerRegistry;
 use crate::message::server::MessageFactory;
 use crate::peer::{ConnectionType, upload_peer};
 use crate::types::UploadStatus;
+use crate::upload_policy::{QueueOrder, UploadPolicy};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 impl Client {
+    /// Install the application's say over upload requests: every request for
+    /// a shared file is put to it, and it can refuse the request with a
+    /// reason the peer reads, or accept it with a priority in the queue.
+    /// Requests for files that are not shared are refused without asking.
+    pub fn set_upload_policy(&self, policy: Arc<dyn UploadPolicy>) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.upload_policy = Some(policy);
+        }
+    }
+
+    /// Go back to accepting every request for a shared file.
+    pub fn clear_upload_policy(&self) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.upload_policy = None;
+        }
+    }
+
+    /// How waiting uploads are ordered among equals: first come, first
+    /// served, or the user served least recently first. Priority and
+    /// privilege always come before either.
+    pub fn set_upload_queue_order(&self, order: QueueOrder) {
+        if let Ok(mut ctx) = self.context.write_safe() {
+            ctx.queue_order = order;
+        }
+    }
+
     /// Cap the total speed of all uploads, in bytes per second; `None`
     /// removes the cap. Takes effect at once, on transfers already running.
     ///

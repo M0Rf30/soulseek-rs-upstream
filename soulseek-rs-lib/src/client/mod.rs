@@ -8,6 +8,7 @@ use crate::types::{
     RoomInfo, RoomTicker, RoomUserStats, SessionLoss, SessionWatch,
     SimilarUser, UserInfo, UserInterests, UserPresence, UserStats, UserStatus,
 };
+use crate::upload_policy::{QueueOrder, UploadPolicy};
 use crate::utils::logger;
 use crate::utils::rate_limit::{RateLimit, UploadSpeed};
 use crate::{
@@ -409,6 +410,8 @@ pub enum ClientOperation {
         /// asked that way instead of with `QueueUpload`: clients built on
         /// Soulseek.NET do, and wait for a `TransferResponse` quoting it.
         transfer_token: Option<u32>,
+        /// Where the peer's connection came from, when that is an address.
+        ip: Option<std::net::IpAddr>,
     },
     /// The peer accepted our upload offer for `token`; start streaming.
     StartUpload {
@@ -586,6 +589,14 @@ pub struct ClientContext {
     /// The cap on what all uploads together send; see
     /// [`Client::set_upload_speed_limit`].
     pub(crate) upload_speed: UploadSpeed,
+    /// The application's say over upload requests; see
+    /// [`Client::set_upload_policy`].
+    pub(crate) upload_policy: Option<Arc<dyn UploadPolicy>>,
+    pub(crate) queue_order: QueueOrder,
+    /// Serving count at which each user was last handed a slot, for
+    /// round-robin ordering.
+    last_served: HashMap<String, u64>,
+    served_count: u64,
     /// Files we share with peers (read-only after connect).
     pub shares: Arc<Shares>,
     /// The directories the current share index was built from.
