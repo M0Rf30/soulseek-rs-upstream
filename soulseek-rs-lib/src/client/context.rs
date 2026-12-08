@@ -6,9 +6,9 @@
 
 use super::{
     ActorSystem, Arc, AtomicBool, AtomicUsize, BROKER_CONNECT_TIMEOUT,
-    BROWSE_PROTECT_WINDOW, ClientContext, DEFAULT_MAX_PEERS,
-    DEFAULT_UPLOAD_SLOTS, DownloadStatus, DownloadStore, HashMap, HashSet,
-    Instant, MAX_PEER_INFOS, MAX_PENDING_PEER_MESSAGES, MAX_SEARCHES,
+    BROWSE_PROTECT_WINDOW, ClientContext, ClientEvent, DEFAULT_MAX_PEERS,
+    DEFAULT_UPLOAD_SLOTS, DownloadStatus, DownloadStore, EventHub, HashMap,
+    HashSet, Instant, MAX_PEER_INFOS, MAX_PENDING_PEER_MESSAGES, MAX_SEARCHES,
     MAX_USER_INFO_REQUESTS, PEER_ADDRESS_TTL, PEER_REPLY_TTL, PENDING_PEER_TTL,
     Recommendation, RoomEvent, RoomInfo, RoomTicker, RoomUserStats, Search,
     SharedDirectory, Shares, SimilarUser, UserInfo, UserInterests, UserMessage,
@@ -29,6 +29,7 @@ impl ClientContext {
     #[must_use]
     pub fn new() -> Self {
         let actor_system = Arc::new(ActorSystem::new());
+        let events = EventHub::default();
 
         Self {
             peer_registry: None,
@@ -88,7 +89,8 @@ impl ClientContext {
             upload_slots: DEFAULT_UPLOAD_SLOTS,
             last_upload_speed: 0,
             upload_events: Vec::new(),
-            downloads: DownloadStore::new(),
+            downloads: DownloadStore::with_events(events.clone()),
+            events,
             actor_system,
         }
     }
@@ -194,6 +196,7 @@ impl ClientContext {
             | RoomEvent::GlobalMessage { .. }
             | RoomEvent::CantCreate { .. } => {}
         }
+        self.events.emit(|| ClientEvent::Room(event.clone()));
         self.room_events.push(event);
     }
 
@@ -313,6 +316,10 @@ impl ClientContext {
         if !take_pending(&mut self.pending_peer_infos, &username, now) {
             return;
         }
+        self.events.emit(|| ClientEvent::PeerInfo {
+            username: username.clone(),
+            info: info.clone(),
+        });
         self.peer_infos.insert(username, (now, info));
         while self.peer_infos.len() > MAX_PEER_INFOS {
             let Some(oldest) = self
@@ -366,6 +373,11 @@ impl ClientContext {
         if !take_pending(&mut self.pending_folders, &key, now) {
             return;
         }
+        self.events.emit(|| ClientEvent::FolderContents {
+            username: key.0.clone(),
+            folder: key.1.clone(),
+            directories: directories.clone(),
+        });
         self.folder_contents.insert(key, (now, directories));
     }
 
@@ -604,13 +616,23 @@ impl ClientContext {
         if !self.wants_user_info(&username) {
             return;
         }
+        let presence = UserPresence {
+            status: UserStatus::from_code(status),
+            privileged,
+        };
+        self.set_presence(username, presence);
+    }
+
+    /// Keep `presence` for `username` and announce it.
+    fn set_presence(&mut self, username: String, presence: UserPresence) {
+        self.events.emit(|| ClientEvent::UserStatus {
+            username: username.clone(),
+            presence,
+        });
         self.user_info
             .entry(username.clone())
             .or_insert_with(|| UserInfo::pending(username))
-            .presence = Some(UserPresence {
-            status: UserStatus::from_code(status),
-            privileged,
-        });
+            .presence = Some(presence);
     }
 
     /// Forget what we know about `username`, so the next poll reports the
@@ -631,14 +653,19 @@ impl ClientContext {
         if !self.wants_user_info(&username) {
             return;
         }
-        self.user_info
-            .entry(username.clone())
-            .or_insert_with(|| UserInfo::pending(username))
-            .stats = Some(UserStats {
+        let stats = UserStats {
             average_speed,
             shared_files,
             shared_folders,
+        };
+        self.events.emit(|| ClientEvent::UserStats {
+            username: username.clone(),
+            stats,
         });
+        self.user_info
+            .entry(username.clone())
+            .or_insert_with(|| UserInfo::pending(username))
+            .stats = Some(stats);
     }
 
     /// Record that we are now watching `username`.
@@ -683,18 +710,20 @@ impl ClientContext {
             return;
         }
         if let Some(status) = status {
-            let entry = self
-                .user_info
-                .entry(username.clone())
-                .or_insert_with(|| UserInfo::pending(username.clone()));
             // The watch reply carries no privileged flag, so keep whatever a
             // previous GetUserStatus told us rather than asserting `false`.
-            let privileged =
-                entry.presence.as_ref().is_some_and(|p| p.privileged);
-            entry.presence = Some(UserPresence {
-                status: UserStatus::from_code(status),
-                privileged,
-            });
+            let privileged = self
+                .user_info
+                .get(&username)
+                .and_then(|info| info.presence.as_ref())
+                .is_some_and(|p| p.privileged);
+            self.set_presence(
+                username.clone(),
+                UserPresence {
+                    status: UserStatus::from_code(status),
+                    privileged,
+                },
+            );
         }
         if let (Some(average_speed), Some(shared_files), Some(shared_folders)) =
             (average_speed, shared_files, shared_folders)
@@ -832,6 +861,10 @@ impl ClientContext {
         if !take_pending(&mut self.pending_browses, &username, now) {
             return;
         }
+        self.events.emit(|| ClientEvent::Browse {
+            username: username.clone(),
+            directories: directories.clone(),
+        });
         self.browse_results.insert(username, (now, directories));
     }
 
@@ -952,6 +985,8 @@ impl ClientContext {
 
     /// Record a private message received from another user.
     pub fn push_private_message(&mut self, message: UserMessage) {
+        self.events
+            .emit(|| ClientEvent::PrivateMessage(message.clone()));
         self.private_messages.push(message);
     }
 

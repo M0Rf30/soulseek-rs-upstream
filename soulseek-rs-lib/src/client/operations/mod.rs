@@ -1,9 +1,9 @@
 use super::{
-    Arc, Client, ClientContext, ClientOperation, ConnectionType, DownloadPeer,
-    DownloadStatus, Duration, Instant, Peer, PeerMessage, PeerRegistry,
-    Receiver, RwLock, RwLockExt, ServerMessage, build_search_response, debug,
-    error, info, mpsc, next_connect_token, next_download_token, thread, trace,
-    warn,
+    Arc, Client, ClientContext, ClientEvent, ClientOperation, ConnectionType,
+    DownloadPeer, DownloadStatus, Duration, Instant, Peer, PeerMessage,
+    PeerRegistry, Receiver, RwLock, RwLockExt, ServerMessage,
+    build_search_response, debug, error, info, mpsc, next_connect_token,
+    next_download_token, thread, trace, warn,
 };
 use crate::message::server::MessageFactory;
 use crate::peer::DownloadError;
@@ -98,9 +98,24 @@ impl Client {
                         let result_token = search_result.token;
 
                         // Find the search with matching token
-                        for search in context.searches.values_mut() {
+                        let ClientContext {
+                            searches, events, ..
+                        } = &mut *context;
+                        for (query, search) in searches.iter_mut() {
                             if search.token == result_token {
-                                search.accept(search_result);
+                                let copy = events
+                                    .is_listening()
+                                    .then(|| search_result.clone());
+                                if search.accept(search_result)
+                                    && let Some(result) = copy
+                                {
+                                    events.emit(|| {
+                                        ClientEvent::SearchResponse {
+                                            query: query.clone(),
+                                            result,
+                                        }
+                                    });
+                                }
                                 break;
                             }
                         }

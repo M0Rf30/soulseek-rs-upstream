@@ -26,8 +26,8 @@ use soulseek_rs::message::Message;
 use soulseek_rs::message::distributed;
 use soulseek_rs::message::server::MessageFactory;
 use soulseek_rs::{
-    Client, ClientSettings, ClientVersion, ConnectionType, DownloadStatus,
-    PeerAddress, SessionLoss, SoulseekRs, UploadStatus,
+    Client, ClientEvent, ClientSettings, ClientVersion, ConnectionType,
+    DownloadStatus, PeerAddress, SessionLoss, SoulseekRs, UploadStatus,
 };
 
 /// Only one test at a time may drive a server.
@@ -329,6 +329,43 @@ fn a_private_message_is_delivered_between_users() {
         .find(|m| m.message() == body)
         .expect("bob should receive alice's message");
     assert_eq!(message.username(), "e2e_alice_pm");
+}
+
+#[test]
+fn a_subscriber_is_pushed_the_message_and_the_room_activity_it_missed_polling()
+{
+    let server = server_or_skip!();
+    let mut alice =
+        Client::with_settings(server.settings("e2e_alice_push", "pw"));
+    let mut bob = Client::with_settings(server.settings("e2e_bob_push", "pw"));
+    alice.connect().expect("alice connect");
+    bob.connect().expect("bob connect");
+    assert!(alice.login().expect("alice login"));
+    assert!(bob.login().expect("bob login"));
+    let pushed = bob.subscribe();
+
+    alice
+        .send_private_message("e2e_bob_push", "pushed, not polled")
+        .expect("send private message");
+    bob.join_room("e2e_push_room").expect("join room");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut message, mut joined) = (false, false);
+    while Instant::now() < deadline && !(message && joined) {
+        let Ok(event) = pushed.recv_timeout(Duration::from_millis(200)) else {
+            continue;
+        };
+        match event {
+            ClientEvent::PrivateMessage(m) => {
+                message |= m.message() == "pushed, not polled"
+                    && m.username() == "e2e_alice_push";
+            }
+            ClientEvent::Room(_) => joined = true,
+            _ => {}
+        }
+    }
+    assert!(message, "the private message must be pushed");
+    assert!(joined, "joining a room must be announced");
 }
 
 #[test]

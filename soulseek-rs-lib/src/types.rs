@@ -102,15 +102,19 @@ impl Search {
     ///
     /// The last accepted response may carry the total past
     /// [`MAX_SEARCH_FILES`]; responses are kept whole rather than truncated.
-    pub fn accept(&mut self, result: SearchResult) {
+    ///
+    /// Returns whether the response was kept.
+    pub fn accept(&mut self, result: SearchResult) -> bool {
         // ponytail: counts files linearly per call — bounded by the response
         // cap; a running total would mean a new pub field on Search.
         let files: usize =
             self.results.iter().map(|result| result.files.len()).sum();
-        if self.results.len() < MAX_SEARCH_RESPONSES && files < MAX_SEARCH_FILES
-        {
+        let kept = self.results.len() < MAX_SEARCH_RESPONSES
+            && files < MAX_SEARCH_FILES;
+        if kept {
             self.results.push(result);
         }
+        kept
     }
 }
 
@@ -596,23 +600,42 @@ impl std::fmt::Display for SessionLoss {
 /// The first loss recorded wins: a displaced session also drops its socket a
 /// moment later, and "displaced" is the reason worth reporting.
 #[derive(Debug, Clone, Default)]
-pub struct SessionWatch(std::sync::Arc<std::sync::atomic::AtomicU8>);
+pub struct SessionWatch {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    events: crate::client::EventHub,
+}
 
 impl SessionWatch {
     const LIVE: u8 = 0;
 
+    /// A watch that announces the loss it records to `events`.
+    #[must_use]
+    pub(crate) fn with_events(events: crate::client::EventHub) -> Self {
+        Self {
+            state: std::sync::Arc::default(),
+            events,
+        }
+    }
+
     pub fn record(&self, loss: SessionLoss) {
-        let _ = self.0.compare_exchange(
-            Self::LIVE,
-            loss as u8,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let first = self
+            .state
+            .compare_exchange(
+                Self::LIVE,
+                loss as u8,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok();
+        if first {
+            self.events
+                .emit(|| crate::client::ClientEvent::SessionLost(loss));
+        }
     }
 
     #[must_use]
     pub fn loss(&self) -> Option<SessionLoss> {
-        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+        match self.state.load(std::sync::atomic::Ordering::Relaxed) {
             1 => Some(SessionLoss::Displaced),
             2 => Some(SessionLoss::Disconnected),
             _ => None,
@@ -620,7 +643,7 @@ impl SessionWatch {
     }
 
     pub fn clear(&self) {
-        self.0
+        self.state
             .store(Self::LIVE, std::sync::atomic::Ordering::Relaxed);
     }
 }

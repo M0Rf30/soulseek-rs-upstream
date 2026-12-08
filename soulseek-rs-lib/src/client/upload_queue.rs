@@ -11,8 +11,8 @@
 //! than the one the rules ask for.
 
 use super::{
-    ActiveUpload, ClientContext, Duration, Instant, Offer, PeerRegistry,
-    UploadJob,
+    ActiveUpload, ClientContext, ClientEvent, Duration, Instant, Offer,
+    PeerRegistry, UploadJob,
 };
 use crate::types::{UploadInfo, UploadStatus};
 use std::collections::HashMap;
@@ -235,12 +235,19 @@ impl ClientContext {
                 }
                 job.recorded = true;
                 let info = queued_info(job, place);
-                self.upload_events.push(info);
+                self.record_upload_event(info);
             }
         }
-        self.cap_upload_events();
 
         (self.peer_registry.clone(), offers)
+    }
+
+    /// Note an upload state for [`Self::take_upload_events`] and tell the
+    /// subscribers about it.
+    pub(super) fn record_upload_event(&mut self, info: UploadInfo) {
+        self.events.emit(|| ClientEvent::Upload(info.clone()));
+        self.upload_events.push(info);
+        self.cap_upload_events();
     }
 
     /// A caller that never drains must not grow the events without bound.
@@ -351,7 +358,7 @@ impl ClientContext {
         let withdrawn = size.is_some();
         if let Some(size) = size {
             found = true;
-            self.upload_events.push(UploadInfo {
+            self.record_upload_event(UploadInfo {
                 username: downloader.to_string(),
                 filename: filename.to_string(),
                 size,
@@ -359,7 +366,6 @@ impl ClientContext {
                 speed_bytes_per_sec: 0.0,
                 status: UploadStatus::Cancelled,
             });
-            self.cap_upload_events();
         }
         (withdrawn, found)
     }
@@ -387,6 +393,7 @@ impl ClientContext {
                 || other.username != upload.username
                 || other.filename != upload.filename
         });
+        self.events.emit(|| ClientEvent::Upload(upload.info()));
         self.active_uploads.insert(token, upload);
         prune_finished(&mut self.active_uploads, FINISHED_UPLOADS_KEPT);
     }
@@ -467,7 +474,7 @@ impl ClientContext {
         let Some(job) = self.retire_offer(token) else {
             return false;
         };
-        self.upload_events.push(UploadInfo {
+        self.record_upload_event(UploadInfo {
             username: job.downloader,
             filename: job.virtual_path,
             size: job.size,
@@ -475,7 +482,6 @@ impl ClientContext {
             speed_bytes_per_sec: 0.0,
             status,
         });
-        self.cap_upload_events();
         true
     }
 

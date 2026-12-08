@@ -181,6 +181,26 @@ struct ActiveUpload {
     started: Instant,
 }
 
+impl ActiveUpload {
+    /// The upload as it is reported now.
+    fn info(&self) -> crate::types::UploadInfo {
+        let bytes_sent =
+            self.bytes_sent.load(std::sync::atomic::Ordering::Relaxed);
+        crate::types::UploadInfo {
+            username: self.username.clone(),
+            filename: self.filename.clone(),
+            size: self.size,
+            bytes_sent,
+            speed_bytes_per_sec: upload_speed(
+                &self.status,
+                bytes_sent,
+                self.started,
+            ),
+            status: self.status.clone(),
+        }
+    }
+}
+
 /// Transfer rate of an in-progress upload, in bytes per second. Finished,
 /// cancelled and failed uploads report zero, matching how a download reports
 /// its speed only while running.
@@ -674,6 +694,8 @@ pub struct ClientContext {
     /// never see a peer that queued and was served inside one poll interval,
     /// and "it waited" is exactly the fact a transfer log must not lose.
     upload_events: Vec<crate::types::UploadInfo>,
+    /// Who is listening for pushes; see [`Client::subscribe`].
+    pub(crate) events: EventHub,
     actor_system: Arc<ActorSystem>,
 }
 /// A roster sorted and de-duplicated, so membership lookups can binary-search
@@ -774,6 +796,7 @@ impl Client {
         logger::init();
         let mut context = ClientContext::for_user(&settings.username);
         context.children = children::Children::new(settings.accept_children);
+        let session = SessionWatch::with_events(context.events.clone());
         Self {
             enable_listen: settings.enable_listen,
             listen_port: settings.listen_port,
@@ -787,11 +810,29 @@ impl Client {
             version: settings.version,
             shared_directories: settings.shared_directories,
             server_handle: None,
-            session: SessionWatch::default(),
+            session,
             listener_stopped: Arc::new(AtomicBool::new(false)),
             listener_released: Arc::new(AtomicBool::new(false)),
             cancel: CancelHandle::new(),
         }
+    }
+
+    /// Listen for everything the client learns, as it happens: private
+    /// messages, room activity, user status and statistics, search responses,
+    /// transfer progress, browse, folder and user-info replies, and the loss
+    /// of the session.
+    ///
+    /// Each call returns a channel of its own that receives every event from
+    /// then on. The polling accessors (`take_private_messages`,
+    /// `take_room_events`, `take_upload_events`, ...) keep working beside it.
+    /// The channel is unbounded: a receiver that is never read holds every
+    /// event, and dropping it is how to unsubscribe.
+    #[must_use]
+    pub fn subscribe(&self) -> Receiver<ClientEvent> {
+        self.context.read().map_or_else(
+            |poisoned| poisoned.into_inner().events.subscribe(),
+            |ctx| ctx.events.subscribe(),
+        )
     }
 
     /// The children currently hanging from us in the distributed search
@@ -876,24 +917,7 @@ impl Client {
                 tokens.sort_unstable();
                 let mut all: Vec<crate::types::UploadInfo> = tokens
                     .into_iter()
-                    .map(|token| {
-                        let upload = &ctx.active_uploads[token];
-                        let bytes_sent = upload
-                            .bytes_sent
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        crate::types::UploadInfo {
-                            username: upload.username.clone(),
-                            filename: upload.filename.clone(),
-                            size: upload.size,
-                            bytes_sent,
-                            speed_bytes_per_sec: upload_speed(
-                                &upload.status,
-                                bytes_sent,
-                                upload.started,
-                            ),
-                            status: upload.status.clone(),
-                        }
-                    })
+                    .map(|token| ctx.active_uploads[token].info())
                     .collect();
                 all.extend(ctx.queued_uploads());
                 all
@@ -971,6 +995,7 @@ mod connection;
 mod context;
 mod distributed;
 mod downloads;
+mod events;
 mod operations;
 mod rooms;
 mod search;
@@ -979,6 +1004,8 @@ mod upload_queue;
 mod uploads;
 
 pub use cancel::CancelHandle;
+pub use events::ClientEvent;
+pub(crate) use events::EventHub;
 
 #[cfg(test)]
 mod tests;

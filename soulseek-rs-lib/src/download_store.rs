@@ -1,3 +1,4 @@
+use crate::client::{ClientEvent, EventHub};
 use crate::peer::part_path_of;
 use crate::types::{Download, DownloadStatus};
 
@@ -9,6 +10,17 @@ pub const MAX_FINISHED_DOWNLOADS: usize = 1000;
 #[derive(Default)]
 pub struct DownloadStore {
     downloads: Vec<Download>,
+    events: EventHub,
+}
+
+/// Tell the subscribers where `download` stands.
+fn announce(events: &EventHub, download: &Download) {
+    events.emit(|| ClientEvent::Download {
+        username: download.username.clone(),
+        filename: download.filename.clone(),
+        token: download.token,
+        status: download.status.clone(),
+    });
 }
 
 /// What names a download's partial: two downloads that agree on all of it
@@ -28,6 +40,15 @@ impl DownloadStore {
         Self::default()
     }
 
+    /// A store that announces every change of a download to `events`.
+    #[must_use]
+    pub const fn with_events(events: EventHub) -> Self {
+        Self {
+            downloads: Vec::new(),
+            events,
+        }
+    }
+
     pub fn add(&mut self, download: Download) {
         let replaced: Vec<Download> = self
             .downloads
@@ -37,6 +58,7 @@ impl DownloadStore {
                     && d.filename == download.filename
             })
             .collect();
+        announce(&self.events, &download);
         self.downloads.push(download);
         self.forget_partials(&replaced);
         self.prune_finished(MAX_FINISHED_DOWNLOADS);
@@ -209,6 +231,7 @@ impl DownloadStore {
         token: u32,
         status: DownloadStatus,
     ) -> bool {
+        let events = self.events.clone();
         let Some(download) = self.get_mut(username, token) else {
             return false;
         };
@@ -224,6 +247,7 @@ impl DownloadStore {
             return false;
         }
         download.status = status;
+        announce(&events, download);
         if download.is_finished() {
             self.prune_finished(MAX_FINISHED_DOWNLOADS);
         }
@@ -235,6 +259,7 @@ impl DownloadStore {
     /// One pass and one prune: a peer can go away with thousands queued, and
     /// applying the cap row by row is quadratic under the store's lock.
     pub fn fail_queued(&mut self, username: &str, reason: &str) {
+        let events = self.events.clone();
         for download in &mut self.downloads {
             if download.username != username
                 || !matches!(download.status, DownloadStatus::Queued)
@@ -244,6 +269,7 @@ impl DownloadStore {
             let failed = DownloadStatus::Failed(Some(reason.to_string()));
             let _ = download.sender.send(failed.clone());
             download.status = failed;
+            announce(&events, download);
         }
         self.prune_finished(MAX_FINISHED_DOWNLOADS);
     }
@@ -258,16 +284,18 @@ impl DownloadStore {
         filename: Option<&str>,
         reason: &str,
     ) {
-        self.downloads.retain(|download| {
+        let events = &self.events;
+        self.downloads.retain_mut(|download| {
             if download.username != username
                 || filename.is_some_and(|name| download.filename != name)
                 || !matches!(download.status, DownloadStatus::Queued)
             {
                 return true;
             }
-            let _ = download
-                .sender
-                .send(DownloadStatus::Failed(Some(reason.to_string())));
+            let failed = DownloadStatus::Failed(Some(reason.to_string()));
+            let _ = download.sender.send(failed.clone());
+            download.status = failed;
+            announce(events, download);
             false
         });
     }
@@ -291,7 +319,9 @@ impl DownloadStore {
             total_bytes: download.size,
             speed_bytes_per_sec: 0.0,
         };
-        Some(download.clone())
+        let claimed = download.clone();
+        announce(&self.events, &claimed);
+        Some(claimed)
     }
 
     pub fn cancel_by_file(
@@ -306,6 +336,7 @@ impl DownloadStore {
         download.status = DownloadStatus::Cancelled;
         let _ = download.sender.send(DownloadStatus::Cancelled);
         let cancelled = download.clone();
+        announce(&self.events, &cancelled);
         self.prune_finished(MAX_FINISHED_DOWNLOADS);
         Some(cancelled)
     }
@@ -320,6 +351,11 @@ impl DownloadStore {
             return false;
         };
         download.queue_position = Some(position);
+        self.events.emit(|| ClientEvent::DownloadQueuePosition {
+            username: username.to_string(),
+            filename: filename.to_string(),
+            place: position,
+        });
         true
     }
 
@@ -338,8 +374,10 @@ impl DownloadStore {
 
         // Told before it goes: whoever follows this download, here or
         // through a daemon, would otherwise wait on it for good.
-        let removed = self.downloads.remove(index);
+        let mut removed = self.downloads.remove(index);
         let _ = removed.sender.send(DownloadStatus::Cancelled);
+        removed.status = DownloadStatus::Cancelled;
+        announce(&self.events, &removed);
         true
     }
 
@@ -355,6 +393,7 @@ impl DownloadStore {
     }
 
     pub fn pause_by_file(&mut self, username: &str, filename: &str) -> bool {
+        let events = self.events.clone();
         let Some(download) = self.get_by_file_mut(username, filename) else {
             return false;
         };
@@ -374,10 +413,12 @@ impl DownloadStore {
 
         download.status = paused_status.clone();
         let _ = download.sender.send(paused_status);
+        announce(&events, download);
         true
     }
 
     pub fn resume_by_file(&mut self, username: &str, filename: &str) -> bool {
+        let events = self.events.clone();
         let Some(download) = self.get_by_file_mut(username, filename) else {
             return false;
         };
@@ -397,6 +438,7 @@ impl DownloadStore {
 
         download.status = resumed_status.clone();
         let _ = download.sender.send(resumed_status);
+        announce(&events, download);
         true
     }
 }

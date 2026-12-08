@@ -1,8 +1,8 @@
 use super::upload_queue::UploadOffer;
 use super::{
-    ActiveUpload, Arc, BrokeredUpload, Client, ClientContext, PeerMessage,
-    RwLock, RwLockExt, ServerMessage, debug, error, next_connect_token,
-    next_upload_token, thread,
+    ActiveUpload, Arc, BrokeredUpload, Client, ClientContext, ClientEvent,
+    PeerMessage, RwLock, RwLockExt, ServerMessage, debug, error,
+    next_connect_token, next_upload_token, thread,
 };
 use crate::actor::peer_registry::PeerRegistry;
 use crate::message::server::MessageFactory;
@@ -384,6 +384,8 @@ impl Client {
         {
             error!("[client] upload {token} to {}: {reason}", upload.username);
             upload.status = UploadStatus::Failed(reason.to_string());
+            let info = upload.info();
+            ctx.events.emit(|| ClientEvent::Upload(info));
         }
         Self::pump_upload_queue(client_context);
     }
@@ -418,6 +420,8 @@ impl Client {
                     Some((upload.username.clone(), upload.filename.clone()));
             }
             upload.status = status;
+            let info = upload.info();
+            ctx.events.emit(|| ClientEvent::Upload(info));
             if let Some(bytes) = streamed
                 && secs > 0.0
             {
