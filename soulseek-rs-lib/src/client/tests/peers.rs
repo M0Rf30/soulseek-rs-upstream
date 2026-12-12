@@ -1,6 +1,7 @@
 //! Uploads, broker connects, and the peers a disconnect may not drop.
 
 use super::*;
+use crate::message::Message;
 
 #[test]
 fn upload_speed_is_reported_only_while_running() {
@@ -256,4 +257,136 @@ fn a_child_lost_hearing_our_new_place_tells_the_server_we_have_room() {
         link,
         level: 3,
     });
+}
+
+/// A client that serves children, running its operations loop, and the
+/// server channel its messages to the server arrive on.
+fn child_serving_client() -> (
+    Arc<RwLock<ClientContext>>,
+    Sender<ClientOperation>,
+    Receiver<ServerMessage>,
+) {
+    let (server, server_rx) = mpsc::channel();
+    let (ops, ops_rx) = mpsc::channel();
+    let context = Arc::new(RwLock::new(ClientContext::for_user("me")));
+    {
+        let mut ctx = context.write().unwrap();
+        ctx.server_sender = Some(server);
+        ctx.operations = Some(ops.clone());
+        ctx.children = children::Children::new(true);
+        ctx.set_fed_by(true);
+    }
+    Client::listen_to_client_operations(
+        ops_rx,
+        context.clone(),
+        "me".to_string(),
+    );
+    (context, ops, server_rx)
+}
+
+/// The server's `ConnectToPeer` for a `D` link: `username` could not dial us
+/// and wants us to dial `port` on loopback, quoting `token`.
+fn firewalled_child(username: &str, port: u16, token: u32) -> ClientOperation {
+    let mut peer = Peer::new(
+        username.to_string(),
+        ConnectionType::D,
+        "127.0.0.1".to_string(),
+        u32::from(port),
+        Some(token),
+        0,
+        0,
+        0,
+    );
+    peer.brokered = true;
+    ClientOperation::ConnectToPeer(peer)
+}
+
+/// Whether the server is told, within a few seconds, that `username` could
+/// not be reached under `token`.
+fn server_hears_cant_connect(
+    server_rx: &Receiver<ServerMessage>,
+    token: u32,
+    username: &str,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Ok(message) = server_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        let ServerMessage::SendMessage(message) = message else {
+            continue;
+        };
+        let mut decoded = Message::new_with_data(message.get_buffer());
+        if decoded.get_message_code() != 1001 {
+            continue;
+        }
+        decoded.set_pointer(8);
+        return decoded.read_int32() == token
+            && decoded.read_string() == username;
+    }
+    false
+}
+
+#[test]
+fn a_firewalled_child_is_dialled_pierced_and_carried() {
+    use std::io::Read;
+
+    let (context, ops, _server_rx) = child_serving_client();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    ops.send(firewalled_child("kid", port, 4711)).unwrap();
+
+    // The child's listening port is dialled and the first thing on the wire is
+    // a PierceFirewall quoting the token the child gave the server.
+    let (mut child_end, _) = listener.accept().expect("we dial the child");
+    child_end
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut frame = [0u8; 9];
+    child_end.read_exact(&mut frame).expect("pierce frame");
+    assert_eq!(frame[..4], 5u32.to_le_bytes(), "length: code and token");
+    assert_eq!(frame[4], 0, "PierceFirewall is peer init code 0");
+    assert_eq!(frame[5..], 4711u32.to_le_bytes(), "the child's token");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while context.read().unwrap().children.usernames() != ["kid"] {
+        assert!(Instant::now() < deadline, "the child was never carried");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_firewalled_child_that_cannot_be_dialled_gets_cant_connect() {
+    let (context, ops, server_rx) = child_serving_client();
+    // A port that was just free: nothing listens on it any more.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    ops.send(firewalled_child("kid", port, 4712)).unwrap();
+
+    assert!(server_hears_cant_connect(&server_rx, 4712, "kid"));
+    assert!(context.read().unwrap().children.is_empty());
+}
+
+#[test]
+fn a_firewalled_child_is_not_dialled_when_we_have_no_room() {
+    let (context, ops, server_rx) = child_serving_client();
+    context.write().unwrap().set_fed_by(false);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    ops.send(firewalled_child("kid", port, 4713)).unwrap();
+
+    assert!(server_hears_cant_connect(&server_rx, 4713, "kid"));
+    assert!(
+        matches!(
+            listener.accept(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "no socket was opened to a child we cannot take"
+    );
 }

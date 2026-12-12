@@ -4,10 +4,14 @@ use super::{
     RwLock, RwLockExt, Sender, ServerActor, ServerMessage, ShareIndex, Shares,
     SoulseekRs, TcpStream, error, info, mpsc, thread, trace, warn,
 };
+use std::io::Write;
+use std::net::ToSocketAddrs;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
+/// How long to wait for a firewalled child's listening port to answer.
+const CHILD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LISTENER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -341,6 +345,52 @@ impl Client {
         let _ = sender.send(ServerMessage::SendMessage(message));
     }
 
+    /// Take on a firewalled distributed child: it could not dial us, so the
+    /// server told us to dial it. Connect to its listening port, quote its
+    /// token in a `PierceFirewall`, and hand the socket over as a child, as
+    /// if it had connected to our listener itself. A child we cannot take, or
+    /// reach, is told so with `CantConnectToPeer` so it looks for another
+    /// parent without waiting out a timeout.
+    fn pierce_child(
+        client_context: &Arc<RwLock<ClientContext>>,
+        own_username: &str,
+        username: &str,
+        host: &str,
+        port: u32,
+        token: u32,
+    ) {
+        let operations = match client_context.read_safe() {
+            Ok(ctx) if ctx.children.has_room() && username != own_username => {
+                ctx.operations.clone()
+            }
+            _ => None,
+        };
+        let stream = operations.as_ref().and_then(|_| {
+            let port = u16::try_from(port).ok()?;
+            let addr = (host, port).to_socket_addrs().ok()?.next()?;
+            let mut stream =
+                TcpStream::connect_timeout(&addr, CHILD_CONNECT_TIMEOUT)
+                    .ok()?;
+            stream
+                .write_all(
+                    &crate::message::server::MessageFactory::build_pierce_firewall_message(token)
+                        .get_buffer(),
+                )
+                .ok()?;
+            Some(stream)
+        });
+        if let (Some(operations), Some(stream)) = (operations, stream) {
+            trace!("[client] pierced firewalled child {username}");
+            let _ = operations.send(ClientOperation::ChildConnected {
+                username: username.to_string(),
+                stream,
+            });
+        } else {
+            trace!("[client] cannot take firewalled child {username}");
+            Self::report_cant_connect(client_context, token, username);
+        }
+    }
+
     pub(crate) fn connect_to_peer(
         peer: Peer,
         client_context: Arc<RwLock<ClientContext>>,
@@ -413,15 +463,16 @@ impl Client {
                 }
             }
             ConnectionType::D => {
-                // ponytail: we never dial out to adopt a child — children
-                // reach us through the listener. Tell the peer rather than
-                // leave it waiting; wire the outbound half if firewalled
-                // children turn out to matter.
+                // A child that could not reach us asked the server to
+                // broker the link: we dial it and quote its token.
                 if let (true, Some(token)) = (peer.brokered, peer.token) {
-                    Self::report_cant_connect(
+                    Self::pierce_child(
                         &client_context,
-                        token,
+                        &own_username,
                         &peer.username,
+                        &peer.host,
+                        peer.port,
+                        token,
                     );
                 }
             }

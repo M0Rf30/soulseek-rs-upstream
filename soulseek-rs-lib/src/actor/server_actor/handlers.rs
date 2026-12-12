@@ -5,7 +5,7 @@
 //! any of it being widened for the move.
 
 use super::{
-    ClientOperation, ClientVersion, ConnectionState, ConnectionType, Duration,
+    ClientOperation, ClientVersion, ConnectionState, Duration,
     LOGIN_VERDICT_TIMEOUT, MessageFactory, MutexExt, Peer, RoomEvent,
     RwLockExt, ServerActor, ServerMessage, SoulseekRs, UserMessage, debug,
     error, post_login_messages,
@@ -402,12 +402,9 @@ impl ServerActor {
     }
 
     fn handle_connect_to_peer(&self, peer: Peer) {
-        if let Some(op) = match peer.connection_type {
-            ConnectionType::P | ConnectionType::F => {
-                Some(ClientOperation::ConnectToPeer(peer))
-            }
-            ConnectionType::D => None,
-        } && let Err(e) = self.client_channel.send(op)
+        if let Err(e) = self
+            .client_channel
+            .send(ClientOperation::ConnectToPeer(peer))
         {
             error!("[server] failed to send ConnectToPeer: {}", e);
         }
