@@ -65,7 +65,10 @@ impl Client {
                 };
                 match operation {
                     ClientOperation::ConnectToPeer(peer) => {
-                        if matches!(peer.connection_type, ConnectionType::F) {
+                        if matches!(
+                            peer.connection_type,
+                            ConnectionType::F | ConnectionType::D
+                        ) {
                             let client_context_clone = client_context.clone();
                             let own_username_clone = own_username.clone();
 

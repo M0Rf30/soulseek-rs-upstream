@@ -44,7 +44,6 @@ use crate::message::server::{
 };
 use crate::message::{Handlers, MessageType};
 use crate::message::{Message, MessageReader};
-use crate::peer::ConnectionType;
 use crate::peer::Peer;
 use crate::types::{
     ClientVersion, Recommendation, RoomEvent, RoomInfo, RoomUserStats,

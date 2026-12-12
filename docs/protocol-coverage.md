@@ -25,7 +25,7 @@ Message names and codes follow the Soulseek protocol as implemented by
 | 15 | LeaveRoom | yes | e2e — room list and membership |
 | 16 | UserJoinedRoom | yes | e2e — a member arriving is announced |
 | 17 | UserLeftRoom | yes | e2e — a member leaving is announced |
-| 18 | ConnectToPeer | yes | e2e — firewalled download and browse |
+| 18 | ConnectToPeer | yes | e2e — firewalled download and browse; unit — a firewalled distributed child is dialled, pierced and carried |
 | 22 | MessageUser | yes | e2e — a private message between users |
 | 23 | MessageAcked | yes | e2e — an offline message is delivered once |
 | 26 | FileSearch | yes | e2e — search round trip, two clients |
@@ -127,9 +127,6 @@ protocol describes:
   files are neither offered nor seen.
 - **Obfuscated connections.** The obfuscated port a peer advertises is parsed
   and stored, but connections are always made in the clear.
-- **Adopting a firewalled child.** A child that cannot reach our listener asks
-  the server to broker; we answer `CantConnectToPeer` rather than dialling out,
-  so only directly reachable peers hang from us.
 - **A profile.** `UserInfoResponse` carries a description and a picture. We
   read a peer's description and send neither of our own.
 - **Refusing by policy.** The only refusal we send for a queue request is
